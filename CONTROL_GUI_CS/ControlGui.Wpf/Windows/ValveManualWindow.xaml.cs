@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Ports;
@@ -28,10 +29,21 @@ namespace ControlGui.Wpf.Windows
         {
             public required int Index;
             public required Slider Slider;
-            public required TextBox TxtPct;
+            public required TextBox TxtValue;
+            public required TextBlock TxtUnit;
             public required TextBlock TxtMeta;
             public bool Updating;
         }
+
+        public sealed record JndTrial(
+            int No,
+            string Valves,
+            string Direction,
+            double Start,
+            double Stop,
+            double Delta,
+            string Unit,
+            string Time);
 
         private readonly record struct AdcPlotSample(double TimeSec, double[] Mv);
 
@@ -54,10 +66,27 @@ namespace ControlGui.Wpf.Windows
         };
 
         private readonly ValveRowUi[] _valveRows = new ValveRowUi[5];
-        private readonly double[] _pctTargets = new double[5];
+        private readonly double[] _targetBytes = new double[5];   // canonical 0..255 wire value
         private readonly object _targetLock = new();
         private readonly object _statsLock = new();
         private readonly TueBinaryEncoder _encoder = new();
+
+        private bool _uiReady = false;
+        private bool _unitIsVolt = false;
+
+        // ---- JND ramp state ----
+        private readonly ObservableCollection<JndTrial> _jndTrials = new();
+        private readonly DispatcherTimer _jndTimer;
+        private bool _jndRunning = false;
+        private bool _jndVolt = true;
+        private bool _jndRampUp = true;
+        private double _jndStartValue = 0.0;
+        private double _jndEndValue = 0.0;
+        private double _jndStep = 0.0;
+        private double _jndCurrent = 0.0;
+        private int _jndTrialNo = 0;
+        private int[] _jndValveIdx = Array.Empty<int>();
+        private DateTime _jndStartedAt;
 
         private readonly List<AdcPlotSample> _adcHistory = new(450);
         private readonly Stopwatch _plotSw = Stopwatch.StartNew();
@@ -96,7 +125,13 @@ namespace ControlGui.Wpf.Windows
             {
                 _motor?.ReadHapticMapping();
             };
-            PanelMapping.MappingChanged += _ => RefreshValveMetas();
+            PanelMapping.MappingChanged += _ => OnMappingChanged();
+
+            _jndTimer = new DispatcherTimer();
+            _jndTimer.Tick += OnJndTick;
+            GridJndTrials.ItemsSource = _jndTrials;
+            ApplyJndDefaults();
+            _uiReady = true;
 
             _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
             _uiTimer.Tick += OnUiTick;
@@ -105,9 +140,20 @@ namespace ControlGui.Wpf.Windows
             Closing += (_, _) =>
             {
                 _uiTimer.Stop();
+                _jndTimer.Stop();
                 StopStreamerAndVent();
                 DisconnectMotor();
             };
+        }
+
+        private void OnMappingChanged()
+        {
+            RefreshValveMetas();
+            if (_unitIsVolt)
+            {
+                ApplyUnitToRows();
+            }
+            UpdateJndRateLabel();
         }
 
         private void BuildValveControls()
@@ -168,7 +214,7 @@ namespace ControlGui.Wpf.Windows
                     VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(0, 0, 8, 0)
                 };
-                var txtPct = new TextBox
+                var txtValue = new TextBox
                 {
                     Text = "0.0",
                     VerticalContentAlignment = VerticalAlignment.Center,
@@ -176,7 +222,7 @@ namespace ControlGui.Wpf.Windows
                     FontFamily = new FontFamily("Consolas"),
                     Margin = new Thickness(0, 0, 4, 0)
                 };
-                var lblPctUnit = new TextBlock
+                var lblUnit = new TextBlock
                 {
                     Text = "%",
                     VerticalAlignment = VerticalAlignment.Center,
@@ -185,18 +231,18 @@ namespace ControlGui.Wpf.Windows
                 };
                 var btnZero = new Button
                 {
-                    Content = "0%",
+                    Content = "0",
                     Padding = new Thickness(6, 2, 6, 2),
                     ToolTip = $"Zero Valve {ValveDefs[idx].Name}"
                 };
 
                 Grid.SetColumn(slider, 0);
-                Grid.SetColumn(txtPct, 1);
-                Grid.SetColumn(lblPctUnit, 2);
+                Grid.SetColumn(txtValue, 1);
+                Grid.SetColumn(lblUnit, 2);
                 Grid.SetColumn(btnZero, 3);
                 ctrlGrid.Children.Add(slider);
-                ctrlGrid.Children.Add(txtPct);
-                ctrlGrid.Children.Add(lblPctUnit);
+                ctrlGrid.Children.Add(txtValue);
+                ctrlGrid.Children.Add(lblUnit);
                 ctrlGrid.Children.Add(btnZero);
                 stack.Children.Add(ctrlGrid);
 
@@ -207,7 +253,8 @@ namespace ControlGui.Wpf.Windows
                 {
                     Index = idx,
                     Slider = slider,
-                    TxtPct = txtPct,
+                    TxtValue = txtValue,
+                    TxtUnit = lblUnit,
                     TxtMeta = lblMeta
                 };
                 _valveRows[idx] = row;
@@ -215,65 +262,194 @@ namespace ControlGui.Wpf.Windows
                 slider.ValueChanged += (_, _) =>
                 {
                     if (row.Updating) return;
-                    SetValvePercent(idx, slider.Value, fromSlider: true);
+                    SetValveValue(idx, slider.Value, fromSlider: true);
                 };
 
-                txtPct.TextChanged += (_, _) =>
+                txtValue.TextChanged += (_, _) =>
                 {
                     if (row.Updating) return;
-                    if (double.TryParse(txtPct.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double v))
+                    if (double.TryParse(txtValue.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double v))
                     {
-                        SetValvePercent(idx, Math.Clamp(v, 0.0, 100.0), fromSlider: false);
+                        SetValveValue(idx, Math.Clamp(v, 0.0, slider.Maximum), fromSlider: false);
                     }
                 };
 
-                btnZero.Click += (_, _) => SetValvePercent(idx, 0.0, fromSlider: false, forceSyncBoth: true);
+                btnZero.Click += (_, _) => SetValveValue(idx, 0.0, fromSlider: false, forceSyncBoth: true);
             }
         }
 
-        private void SetValvePercent(int idx, double pct, bool fromSlider, bool forceSyncBoth = false)
+        // ------------------------------------------------------------------
+        // Unit-aware valve targets (canonical value = wire byte 0..255)
+        // ------------------------------------------------------------------
+
+        private static string ComboTag(ComboBox combo, string fallback) =>
+            (combo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? fallback;
+
+        private double MaxUnitValue(bool volt)
         {
-            pct = Math.Clamp(pct, 0.0, 100.0);
+            double vmax = PanelMapping.CurrentConfig.VMaxV;
+            return volt ? Math.Max(0.01, vmax) : 100.0;
+        }
+
+        private static string FormatUnitValue(double value, bool volt) =>
+            volt ? value.ToString("F2", CultureInfo.InvariantCulture)
+                 : value.ToString("F1", CultureInfo.InvariantCulture);
+
+        private double ByteFromValue(double value, bool volt)
+        {
+            if (!volt)
+                return Math.Clamp(value, 0.0, 100.0) * 255.0 / 100.0;
+            return VoltageToByte(value);
+        }
+
+        private double ValueFromByte(double byteValue, bool volt)
+        {
+            byteValue = Math.Clamp(byteValue, 0.0, 255.0);
+            if (!volt)
+                return byteValue * 100.0 / 255.0;
+            return ByteToVoltage(byteValue);
+        }
+
+        /// <summary>First wire byte that actually opens the valve (force above deadband).</summary>
+        private double MinOpenByte()
+        {
+            var cfg = PanelMapping.CurrentConfig;
+            double lsb = HapticConstants.ForceLsbN;
+            return Math.Clamp(Math.Floor(cfg.FThreshN / lsb) + 1.0, 1.0, 255.0);
+        }
+
+        /// <summary>Map a desired valve voltage (V) to the CAN 0x300 wire byte.</summary>
+        private double VoltageToByte(double voltage)
+        {
+            var cfg = PanelMapping.CurrentConfig;
+            if (voltage <= 0.0) return 0.0;
+
+            double force;
+            if (voltage <= cfg.VMinV)
+            {
+                // The valve jumps from 0 to V_min as soon as it opens.
+                return MinOpenByte();
+            }
+            else if (voltage >= cfg.VMaxV)
+            {
+                force = cfg.FRatedN;
+            }
+            else
+            {
+                double slope = (cfg.FRatedN - cfg.FThreshN) /
+                               Math.Max(0.01, cfg.VMaxV - cfg.VMinV);
+                force = cfg.FThreshN + (voltage - cfg.VMinV) * slope;
+            }
+            return Math.Clamp(Math.Round(force / HapticConstants.ForceLsbN), MinOpenByte(), 255.0);
+        }
+
+        /// <summary>Map a wire byte back to the voltage the mapping produces.</summary>
+        private double ByteToVoltage(double byteValue)
+        {
+            byteValue = Math.Clamp(byteValue, 0.0, 255.0);
+            if (byteValue < 0.5) return 0.0;
+            double forceN = byteValue * HapticConstants.ForceLsbN;
+            return PanelMapping.CurrentConfig.ComputeVoltage(forceN);
+        }
+
+        private void SetValveValue(int idx, double value, bool fromSlider, bool forceSyncBoth = false)
+        {
+            double max = MaxUnitValue(_unitIsVolt);
+            value = Math.Clamp(value, 0.0, max);
+            double byteValue = ByteFromValue(value, _unitIsVolt);
+
             lock (_targetLock)
             {
-                _pctTargets[idx] = pct;
+                _targetBytes[idx] = byteValue;
             }
 
             var row = _valveRows[idx];
             row.Updating = true;
             if (!fromSlider || forceSyncBoth)
             {
-                row.Slider.Value = pct;
+                row.Slider.Value = value;
             }
             if (fromSlider || forceSyncBoth)
             {
-                row.TxtPct.Text = pct.ToString("F1", CultureInfo.InvariantCulture);
+                row.TxtValue.Text = FormatUnitValue(value, _unitIsVolt);
             }
             row.Updating = false;
 
-            UpdateRowMeta(row, pct);
+            UpdateRowMeta(row, byteValue);
+        }
+
+        private void SetValveByte(int idx, double byteValue)
+        {
+            byteValue = Math.Clamp(byteValue, 0.0, 255.0);
+            lock (_targetLock)
+            {
+                _targetBytes[idx] = byteValue;
+            }
+
+            var row = _valveRows[idx];
+            double value = ValueFromByte(byteValue, _unitIsVolt);
+            row.Updating = true;
+            row.Slider.Value = Math.Clamp(value, row.Slider.Minimum, row.Slider.Maximum);
+            row.TxtValue.Text = FormatUnitValue(value, _unitIsVolt);
+            row.Updating = false;
+            UpdateRowMeta(row, byteValue);
+        }
+
+        private void ApplyUnitToRows()
+        {
+            bool volt = _unitIsVolt;
+            double max = MaxUnitValue(volt);
+
+            for (int i = 0; i < 5; i++)
+            {
+                var row = _valveRows[i];
+                if (row == null) continue;
+
+                double byteValue;
+                lock (_targetLock) { byteValue = _targetBytes[i]; }
+                double value = Math.Clamp(ValueFromByte(byteValue, volt), 0.0, max);
+
+                row.Updating = true;
+                row.Slider.Maximum = max;
+                row.Slider.TickFrequency = volt ? 0.01 : 1.0;
+                row.Slider.Value = value;
+                row.TxtValue.Text = FormatUnitValue(value, volt);
+                row.TxtUnit.Text = volt ? "V" : "%";
+                row.Updating = false;
+
+                UpdateRowMeta(row, byteValue);
+            }
+
+            TxtUnitInfo.Text = volt
+                ? $"0 – {max:F2} V  (voltage mapping)"
+                : "0 – 100 %  (force 0–25.5 N)";
+        }
+
+        private void OnSliderUnitChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_uiReady) return;
+            _unitIsVolt = ComboTag(CboSliderUnit, "pct") == "volt";
+            ApplyUnitToRows();
         }
 
         private void RefreshValveMetas()
         {
-            foreach (var row in _valveRows)
+            for (int i = 0; i < 5; i++)
             {
+                var row = _valveRows[i];
                 if (row == null) continue;
-                UpdateRowMeta(row, row.Slider.Value);
+                double byteValue;
+                lock (_targetLock) { byteValue = _targetBytes[i]; }
+                UpdateRowMeta(row, byteValue);
             }
         }
 
-        private void UpdateRowMeta(ValveRowUi row, double pct)
+        private void UpdateRowMeta(ValveRowUi row, double byteValue)
         {
-            byte uByte = PctToWireByte(pct);
+            int uByte = (int)Math.Clamp(Math.Round(byteValue), 0, 255);
             double forceN = uByte * HapticConstants.ForceLsbN;
             double vDac = PanelMapping.CurrentConfig.ComputeVoltage(forceN);
             row.TxtMeta.Text = $"Byte: {uByte,3} | F: {forceN,4:F1} N | DAC: {vDac:F2} V";
-        }
-
-        private static byte PctToWireByte(double pct)
-        {
-            return (byte)Math.Clamp((int)Math.Round(pct * 255.0 / 100.0), 0, 255);
         }
 
         // ------------------------------------------------------------------
@@ -418,7 +594,7 @@ namespace ControlGui.Wpf.Windows
                     lock (_targetLock)
                     {
                         for (int i = 0; i < 5; i++)
-                            payload[i] = PctToWireByte(_pctTargets[i]);
+                            payload[i] = (byte)Math.Clamp((int)Math.Round(_targetBytes[i]), 0, 255);
                     }
                     payload[5] = 0;
                     payload[6] = 0;
@@ -474,7 +650,7 @@ namespace ControlGui.Wpf.Windows
         private void OnVentAllClick(object sender, RoutedEventArgs e)
         {
             for (int i = 0; i < 5; i++)
-                SetValvePercent(i, 0.0, fromSlider: false, forceSyncBoth: true);
+                SetValveValue(i, 0.0, fromSlider: false, forceSyncBoth: true);
         }
 
         private void OnSetAllPresetClick(object sender, RoutedEventArgs e)
@@ -482,14 +658,284 @@ namespace ControlGui.Wpf.Windows
             if (sender is Button btn &&
                 double.TryParse(btn.Tag?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double pct))
             {
+                double value = pct / 100.0 * MaxUnitValue(_unitIsVolt);
                 for (int i = 0; i < 5; i++)
-                    SetValvePercent(i, pct, fromSlider: false, forceSyncBoth: true);
+                    SetValveValue(i, value, fromSlider: false, forceSyncBoth: true);
             }
         }
 
         private void OnPingEsp32Click(object sender, RoutedEventArgs e)
         {
             _motor?.PingHaptic(0x5A);
+        }
+
+        // ------------------------------------------------------------------
+        // JND ramp test
+        // ------------------------------------------------------------------
+
+        private static string FormatJnd(double value, bool volt) => FormatUnitValue(value, volt);
+
+        private void ApplyJndDefaults()
+        {
+            bool volt = ComboTag(CboJndUnit, "volt") == "volt";
+            var cfg = PanelMapping.CurrentConfig;
+
+            if (volt)
+            {
+                TxtJndStart.Text = cfg.VMinV.ToString("F2", CultureInfo.InvariantCulture);
+                TxtJndEnd.Text = cfg.VMaxV.ToString("F2", CultureInfo.InvariantCulture);
+                TxtJndStep.Text = "0.02";
+            }
+            else
+            {
+                TxtJndStart.Text = "0.0";
+                TxtJndEnd.Text = "100.0";
+                TxtJndStep.Text = "2.0";
+            }
+            TxtJndInterval.Text = "200";
+            UpdateJndRateLabel();
+        }
+
+        private void OnJndDefaultsClick(object sender, RoutedEventArgs e)
+        {
+            ApplyJndDefaults();
+        }
+
+        private void OnJndUnitChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_uiReady) return;
+            _jndVolt = ComboTag(CboJndUnit, "volt") == "volt";
+            ApplyJndDefaults();
+        }
+
+        private void OnJndParamTextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (!_uiReady) return;
+            UpdateJndRateLabel();
+        }
+
+        private void UpdateJndRateLabel()
+        {
+            bool volt = ComboTag(CboJndUnit, "volt") == "volt";
+            string unit = volt ? "V" : "%";
+
+            if (double.TryParse(TxtJndStep.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double step) &&
+                double.TryParse(TxtJndInterval.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double ms) &&
+                step > 0 && ms > 0)
+            {
+                double rate = step / (ms / 1000.0);
+                TxtJndRate.Text = $"Rate: {step:F3} {unit} / {ms:F0} ms = {rate:F2} {unit}/s";
+            }
+            else
+            {
+                TxtJndRate.Text = "Rate: ---";
+            }
+        }
+
+        private int[] GetJndValves()
+        {
+            var list = new List<int>(5);
+            if (ChkJndA.IsChecked == true) list.Add(0);
+            if (ChkJndB.IsChecked == true) list.Add(1);
+            if (ChkJndC.IsChecked == true) list.Add(2);
+            if (ChkJndD.IsChecked == true) list.Add(3);
+            if (ChkJndE.IsChecked == true) list.Add(4);
+            return list.ToArray();
+        }
+
+        private bool TryParseJnd(
+            out double start,
+            out double end,
+            out double step,
+            out double intervalMs,
+            out bool volt,
+            out string error)
+        {
+            start = end = step = 0.0;
+            intervalMs = 200.0;
+            volt = ComboTag(CboJndUnit, "volt") == "volt";
+            error = "";
+            double max = MaxUnitValue(volt);
+            string unit = volt ? "V" : "%";
+
+            if (!double.TryParse(TxtJndStart.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out start) ||
+                start < 0.0 || start > max)
+            {
+                error = $"Start value must be 0..{max:F2} {unit}.";
+                return false;
+            }
+            if (!double.TryParse(TxtJndEnd.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out end) ||
+                end < 0.0 || end > max)
+            {
+                error = $"End value must be 0..{max:F2} {unit}.";
+                return false;
+            }
+            if (!double.TryParse(TxtJndStep.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out step) ||
+                step <= 0.0)
+            {
+                error = "Step must be greater than zero.";
+                return false;
+            }
+            if (!double.TryParse(TxtJndInterval.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out intervalMs) ||
+                intervalMs < 20.0 || intervalMs > 5000.0)
+            {
+                error = "Step interval must be 20..5000 ms.";
+                return false;
+            }
+
+            bool up = ComboTag(CboJndDirection, "inc") == "inc";
+            if (up && end <= start)
+            {
+                error = "For an increasing ramp the end value must be above the start value.";
+                return false;
+            }
+            if (!up && end >= start)
+            {
+                error = "For a decreasing ramp the end value must be below the start value.";
+                return false;
+            }
+            return true;
+        }
+
+        private void OnJndStartClick(object sender, RoutedEventArgs e)
+        {
+            if (_motor?.Snapshot().Connected != true)
+            {
+                MessageBox.Show(this, "Connect the STM32 link first.", "Not Connected",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            if (!TryParseJnd(out double start, out double end, out double step,
+                             out double intervalMs, out bool volt, out string error))
+            {
+                MessageBox.Show(this, error, "Invalid JND Parameters", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            int[] valves = GetJndValves();
+            if (valves.Length == 0)
+            {
+                MessageBox.Show(this, "Select at least one valve (A..E).", "No Valve Selected",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            if (ChkStream.IsChecked != true)
+            {
+                ChkStream.IsChecked = true;
+            }
+            SyncStreamer(true);
+
+            _jndVolt = volt;
+            _jndRampUp = ComboTag(CboJndDirection, "inc") == "inc";
+            _jndStartValue = start;
+            _jndEndValue = end;
+            _jndStep = step;
+            _jndCurrent = start;
+            _jndValveIdx = valves;
+            _jndStartedAt = DateTime.Now;
+
+            if (ChkZeroOthersJnd.IsChecked == true)
+            {
+                for (int i = 0; i < 5; i++)
+                {
+                    if (!valves.Contains(i)) SetValveByte(i, 0);
+                }
+            }
+
+            double byteValue = ByteFromValue(start, volt);
+            foreach (int idx in valves) SetValveByte(idx, byteValue);
+
+            _jndRunning = true;
+            _jndTimer.Interval = TimeSpan.FromMilliseconds(intervalMs);
+            _jndTimer.Start();
+
+            BtnJndStart.IsEnabled = false;
+            BtnJndStop.IsEnabled = true;
+            BtnJndDetect.IsEnabled = true;
+
+            string unit = volt ? "V" : "%";
+            string names = string.Join(", ", valves.Select(i => ValveDefs[i].Name));
+            TxtJndStatus.Text =
+                $"Ramping {(_jndRampUp ? "up" : "down")} {FormatJnd(start, volt)} → {FormatJnd(end, volt)} {unit}, " +
+                $"step {FormatJnd(step, volt)} {unit} every {intervalMs:F0} ms on valve(s) {names}.";
+        }
+
+        private void OnJndTick(object? sender, EventArgs e)
+        {
+            if (!_jndRunning) return;
+
+            double next = _jndCurrent + (_jndRampUp ? _jndStep : -_jndStep);
+            bool reachedEnd = _jndRampUp ? next >= _jndEndValue : next <= _jndEndValue;
+            if (reachedEnd) next = _jndEndValue;
+            _jndCurrent = next;
+
+            double byteValue = ByteFromValue(next, _jndVolt);
+            foreach (int idx in _jndValveIdx) SetValveByte(idx, byteValue);
+
+            double elapsed = (DateTime.Now - _jndStartedAt).TotalSeconds;
+            double delta = Math.Abs(next - _jndStartValue);
+            string unit = _jndVolt ? "V" : "%";
+            TxtJndStatus.Text =
+                $"Ramping {(_jndRampUp ? "up ↑" : "down ↓")}: {FormatJnd(next, _jndVolt)} {unit} | " +
+                $"Δ from start {FormatJnd(delta, _jndVolt)} {unit} | {elapsed:F1} s";
+
+            if (reachedEnd)
+            {
+                StopJndRamp($"Reached end value {FormatJnd(_jndEndValue, _jndVolt)} {unit} without a detection.");
+            }
+        }
+
+        private void OnJndDetectClick(object sender, RoutedEventArgs e)
+        {
+            if (!_jndRunning) return;
+
+            double stop = _jndCurrent;
+            double delta = Math.Abs(stop - _jndStartValue);
+            string unit = _jndVolt ? "V" : "%";
+
+            RecordJndTrial(stop, delta);
+            StopJndRamp($"Detected at {FormatJnd(stop, _jndVolt)} {unit}.  JND (Δ from start) = {FormatJnd(delta, _jndVolt)} {unit}.  Value held.");
+        }
+
+        private void OnJndStopClick(object sender, RoutedEventArgs e)
+        {
+            if (_jndRunning)
+            {
+                StopJndRamp("Stopped by the operator (trial not recorded).");
+            }
+        }
+
+        private void StopJndRamp(string status)
+        {
+            _jndRunning = false;
+            _jndTimer.Stop();
+            BtnJndStart.IsEnabled = true;
+            BtnJndStop.IsEnabled = false;
+            BtnJndDetect.IsEnabled = false;
+            TxtJndStatus.Text = status;
+        }
+
+        private void RecordJndTrial(double stop, double delta)
+        {
+            _jndTrialNo++;
+            string valves = string.Join(string.Empty, _jndValveIdx.Select(i => ValveDefs[i].Name));
+            _jndTrials.Insert(0, new JndTrial(
+                _jndTrialNo,
+                valves,
+                _jndRampUp ? "up" : "down",
+                _jndStartValue,
+                stop,
+                delta,
+                _jndVolt ? "V" : "%",
+                DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)));
+        }
+
+        private void OnJndClearClick(object sender, RoutedEventArgs e)
+        {
+            _jndTrials.Clear();
+            _jndTrialNo = 0;
         }
 
         private void OnPlotFilterChanged(object sender, RoutedEventArgs e)

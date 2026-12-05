@@ -1004,7 +1004,7 @@ namespace ControlGui.Tests
                     Thread.Sleep(20);
                 Assert.IsTrue(worker.Snapshot().Connected);
 
-                uint seqBefore = worker.Snapshot().HapticMappingSeq;
+                long seqBefore = worker.Snapshot().HapticMappingSeq;
                 worker.SetHapticMapping(0.80, 1.80, 0.25, 10.0, false);
                 deadline = DateTime.UtcNow.AddSeconds(3);
                 while (worker.Snapshot().HapticMappingSeq == seqBefore && DateTime.UtcNow < deadline)
@@ -1026,7 +1026,7 @@ namespace ControlGui.Tests
             }
             finally
             {
-                worker.Stop();
+                worker.Shutdown();
             }
         }
     }

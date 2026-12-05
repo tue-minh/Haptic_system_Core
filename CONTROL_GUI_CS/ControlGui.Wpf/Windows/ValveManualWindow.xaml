@@ -62,6 +62,17 @@
                                     Background="#D32F2F" Foreground="White" FontWeight="Bold" Click="OnVentAllClick"/>
                         </Grid>
 
+                        <!-- Slider unit: % force or valve voltage -->
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                            <TextBlock Text="Slider unit:" VerticalAlignment="Center" Foreground="#616161" Margin="0,0,8,0"/>
+                            <ComboBox x:Name="CboSliderUnit" Width="130" Margin="0,0,8,0" SelectionChanged="OnSliderUnitChanged">
+                                <ComboBoxItem Content="% Force" Tag="pct" IsSelected="True"/>
+                                <ComboBoxItem Content="Voltage (V)" Tag="volt"/>
+                            </ComboBox>
+                            <TextBlock x:Name="TxtUnitInfo" Text="0 – 100 %" VerticalAlignment="Center"
+                                       FontFamily="Consolas" FontSize="11" Foreground="#757575"/>
+                        </StackPanel>
+
                         <!-- Quick Set All Presets -->
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
                             <TextBlock Text="Set All:" VerticalAlignment="Center" Foreground="#616161" Margin="0,0,8,0"/>
@@ -82,6 +93,108 @@
                                 <TextBlock x:Name="TxtWireFrame" Text="Wire 0x300: ---" FontFamily="Consolas" FontSize="10" Foreground="#757575" TextWrapping="Wrap" Margin="0,2,0,0"/>
                             </StackPanel>
                         </Border>
+                    </StackPanel>
+                </GroupBox>
+
+                <!-- JND test: ramp one or more valves until the participant notices -->
+                <GroupBox Header="JND Test  (ramp until the participant notices)" FontWeight="Bold" Margin="0,0,0,8">
+                    <StackPanel Margin="6" TextElement.FontWeight="Normal">
+                        <TextBlock Text="Valves under test:" Foreground="#616161" Margin="0,0,0,4"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                            <CheckBox x:Name="ChkJndA" Content="A" IsChecked="True" Margin="0,0,12,0" FontWeight="SemiBold"/>
+                            <CheckBox x:Name="ChkJndB" Content="B" IsChecked="True" Margin="0,0,12,0" FontWeight="SemiBold"/>
+                            <CheckBox x:Name="ChkJndC" Content="C" IsChecked="True" Margin="0,0,12,0" FontWeight="SemiBold"/>
+                            <CheckBox x:Name="ChkJndD" Content="D" IsChecked="True" Margin="0,0,12,0" FontWeight="SemiBold"/>
+                            <CheckBox x:Name="ChkJndE" Content="E" IsChecked="True" Margin="0,0,12,0" FontWeight="SemiBold"/>
+                            <CheckBox x:Name="ChkZeroOthersJnd" Content="Zero unselected" IsChecked="True" VerticalAlignment="Center"/>
+                        </StackPanel>
+
+                        <Grid Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="70"/>
+                                <ColumnDefinition Width="140"/>
+                                <ColumnDefinition Width="80"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Unit:" VerticalAlignment="Center" Margin="0,2"/>
+                            <ComboBox Grid.Row="0" Grid.Column="1" x:Name="CboJndUnit" Margin="0,2,8,2" SelectionChanged="OnJndUnitChanged">
+                                <ComboBoxItem Content="% Force" Tag="pct"/>
+                                <ComboBoxItem Content="Voltage (V)" Tag="volt" IsSelected="True"/>
+                            </ComboBox>
+
+                            <TextBlock Grid.Row="0" Grid.Column="2" Text="Direction:" VerticalAlignment="Center" Margin="8,2,0,2"/>
+                            <ComboBox Grid.Row="0" Grid.Column="3" x:Name="CboJndDirection" Margin="0,2">
+                                <ComboBoxItem Content="Increase ↑" Tag="inc" IsSelected="True"/>
+                                <ComboBoxItem Content="Decrease ↓" Tag="dec"/>
+                            </ComboBox>
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Defaults:" VerticalAlignment="Center" Margin="0,2"/>
+                            <Button Grid.Row="1" Grid.Column="1" x:Name="BtnJndDefaults" Content="Load defaults" Margin="0,2,8,2"
+                                    Padding="6,2" HorizontalAlignment="Left" Click="OnJndDefaultsClick"/>
+                            <TextBlock Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" x:Name="TxtJndRate"
+                                       Text="Rate: ---" VerticalAlignment="Center" FontFamily="Consolas" FontSize="11"
+                                       Foreground="#757575" Margin="8,2,0,2"/>
+                        </Grid>
+
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="70"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="76"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Start value:" VerticalAlignment="Center" Margin="0,2"/>
+                            <TextBox Grid.Row="0" Grid.Column="1" x:Name="TxtJndStart" Text="0.70" Margin="0,2,8,2" TextChanged="OnJndParamTextChanged"/>
+                            <TextBlock Grid.Row="0" Grid.Column="2" Text="End value:" VerticalAlignment="Center" Margin="8,2,0,2"/>
+                            <TextBox Grid.Row="0" Grid.Column="3" x:Name="TxtJndEnd" Text="2.20" Margin="0,2" TextChanged="OnJndParamTextChanged"/>
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Step:" VerticalAlignment="Center" Margin="0,2"/>
+                            <TextBox Grid.Row="1" Grid.Column="1" x:Name="TxtJndStep" Text="0.02" Margin="0,2,8,2" TextChanged="OnJndParamTextChanged"/>
+                            <TextBlock Grid.Row="1" Grid.Column="2" Text="Interval (ms):" VerticalAlignment="Center" Margin="8,2,0,2"/>
+                            <TextBox Grid.Row="1" Grid.Column="3" x:Name="TxtJndInterval" Text="200" Margin="0,2" TextChanged="OnJndParamTextChanged"/>
+                        </Grid>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                            <Button x:Name="BtnJndStart" Content="Start ramp" Width="110" Height="28"
+                                    Background="#1976D2" Foreground="White" FontWeight="Bold" Margin="0,0,8,0" Click="OnJndStartClick"/>
+                            <Button x:Name="BtnJndStop" Content="Stop" Width="80" Height="28" IsEnabled="False" Click="OnJndStopClick"/>
+                        </StackPanel>
+
+                        <Button x:Name="BtnJndDetect" Content="PARTICIPANT:  I NOTICE THE CHANGE"
+                                Height="46" FontSize="14" FontWeight="Bold"
+                                Background="#D32F2F" Foreground="White" IsEnabled="False"
+                                ToolTip="Stops the ramp immediately and records the value where the change was noticed."
+                                Click="OnJndDetectClick"/>
+
+                        <TextBlock x:Name="TxtJndStatus" Text="Idle — press Start ramp." FontFamily="Consolas" FontSize="11"
+                                   Foreground="#424242" TextWrapping="Wrap" Margin="0,6,0,4"/>
+
+                        <DataGrid x:Name="GridJndTrials" AutoGenerateColumns="False" IsReadOnly="True"
+                                  Height="130" FontSize="11" FontFamily="Consolas" Margin="0,2,0,4"
+                                  HeadersVisibility="Column" CanUserAddRows="False">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="#" Binding="{Binding No}" Width="34"/>
+                                <DataGridTextColumn Header="Valves" Binding="{Binding Valves}" Width="60"/>
+                                <DataGridTextColumn Header="Dir" Binding="{Binding Direction}" Width="42"/>
+                                <DataGridTextColumn Header="Start" Binding="{Binding Start, StringFormat=F2}" Width="58"/>
+                                <DataGridTextColumn Header="Stop" Binding="{Binding Stop, StringFormat=F2}" Width="58"/>
+                                <DataGridTextColumn Header="Delta" Binding="{Binding Delta, StringFormat=F2}" Width="58"/>
+                                <DataGridTextColumn Header="Unit" Binding="{Binding Unit}" Width="42"/>
+                                <DataGridTextColumn Header="Time" Binding="{Binding Time}" Width="*"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+
+                        <Button Content="Clear trials" Padding="8,3" HorizontalAlignment="Left" Click="OnJndClearClick"/>
                     </StackPanel>
                 </GroupBox>
 

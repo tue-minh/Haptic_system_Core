@@ -25,3 +25,5 @@
 - Prefers embedded firmware organized as a few cohesive modules (config / protocol / core) rather than a fine-grained one-class-per-file split — pushed back on an over-modularized file layout and asked for consolidation. Confidence: 0.6
 - Wants finished work committed and pushed straight to `main` ("push on main for me") rather than delivered as a feature branch or PR — treat landing the change on the main branch as part of the job. Confidence: 0.6
 - Agent permission settings should auto-allow the normal edit/build/test/git workflow but explicitly gate the risky ones: any file deletion and any access (read or write) outside the workspace must be ask/deny rather than allowed. Confidence: 0.75
+- Prefers hardware control surfaces to be settable in the physically meaningful units — e.g. a valve slider selectable in both % force and voltage (V) — rather than welded to one fixed derived unit ("not just fixed by control only %"). Confidence: 0.6
+- Wants single-purpose launchers (e.g. an experiment's own `.bat`) to open only that standalone window, self-contained with its own connections — not spawn the main application window alongside it. Confidence: 0.6
