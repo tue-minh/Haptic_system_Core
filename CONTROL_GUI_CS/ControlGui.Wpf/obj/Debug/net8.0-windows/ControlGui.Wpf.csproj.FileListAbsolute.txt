@@ -194,3 +194,7 @@ C:\Users\nguye\OneDrive\Desktop\Control\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\
 C:\Users\nguye\OneDrive\Desktop\Control\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Windows\GripperTransitionWindow.g.cs
 C:\Users\nguye\OneDrive\Desktop\Control\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Windows\ValveManualWindow.g.cs
 C:\Users\nguye\OneDrive\Desktop\Control\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Windows\ValveManualWindow.baml
+C:\Users\nguye\OneDrive\Desktop\Control\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Windows\SupRingControlWindow.g.cs
+C:\Users\nguye\OneDrive\Desktop\Control\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Windows\SupRingControlWindow.baml
+C:\Users\nguye\OneDrive\Desktop\Control\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Panels\HapticMappingPanel.baml
+C:\Users\nguye\OneDrive\Desktop\Control\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Panels\HapticMappingPanel.g.cs

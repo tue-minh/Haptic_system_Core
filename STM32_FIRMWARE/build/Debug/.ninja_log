@@ -4,10 +4,10 @@
 71	2014	8171141951247371	CMakeFiles/MM_control.dir/USB_DEVICE/App/usb_device.c.obj	d36790bfb3a22522
 207	2049	8171141952623940	CMakeFiles/MM_control.dir/Core/Src/i2c.c.obj	9f8bc1e8efc32506
 138	2066	8171141951932534	CMakeFiles/MM_control.dir/Core/Src/gpio.c.obj	9e97a7791d1d1bff
-154	2084	8171141952094590	CMakeFiles/MM_control.dir/Core/Src/freertos.c.obj	dce6aaefa698da0b
+140	3608	8173895313362356	CMakeFiles/MM_control.dir/Core/Src/freertos.c.obj	dce6aaefa698da0b
 87	2113	8171141951402974	CMakeFiles/MM_control.dir/USB_DEVICE/App/usbd_desc.c.obj	9625d4b3ea047605
 59	2214	8171141951151724	CMakeFiles/MM_control.dir/USB_DEVICE/Target/usbd_conf.c.obj	bd8cafc299e2f9ac
-99	2229	8171141951538991	CMakeFiles/MM_control.dir/USB_DEVICE/App/usbd_cdc_if.c.obj	94831094931c1b
+94	3436	8173895312982593	CMakeFiles/MM_control.dir/USB_DEVICE/App/usbd_cdc_if.c.obj	94831094931c1b
 119	2347	8171141951742862	CMakeFiles/MM_control.dir/Core/Src/main.c.obj	eaac5dc56bc1564d
 2113	2991	8171141971698437	CMakeFiles/MM_control.dir/Core/Src/sysmem.c.obj	799f7bca02e9cad2
 1958	3141	8171141970143141	CMakeFiles/MM_control.dir/Core/Src/tim.c.obj	21086f42e2920649
@@ -20,14 +20,14 @@
 2214	3547	8171141972709044	CMakeFiles/MM_control.dir/Core/Src/syscalls.c.obj	eb6cee25871cb8c1
 2015	3635	8171141970718187	CMakeFiles/MM_control.dir/Core/Src/usart.c.obj	ab5dbd85bb75b0fa
 2991	4710	8171141980458248	CMakeFiles/MM_control.dir/Core/Src/tue_sts3215_hal.c.obj	4e10630643c2d3a2
-3350	5064	8171141984069215	CMakeFiles/MM_control.dir/Core/Src/tue_haptic_bridge.c.obj	ce484ec5a5c243b6
+163	3535	8173895313661759	CMakeFiles/MM_control.dir/Core/Src/tue_haptic_bridge.c.obj	ce484ec5a5c243b6
 3141	5239	8171141981961266	CMakeFiles/MM_control.dir/Core/Src/tue_sts3215.c.obj	f2de663503670c4
 3453	5310	8171141985093269	CMakeFiles/MM_control.dir/Core/Src/tue_ps2.c.obj	95da2e1608d0c09b
 3548	5428	8171141986044018	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Core/Src/system_stm32f4xx.c.obj	6bd87556033d851e
 3498	5481	8171141985549277	CMakeFiles/MM_control.dir/Core/Src/tue_stepper.c.obj	75b5f240ad111a8f
 3420	5506	8171141984764095	CMakeFiles/MM_control.dir/Core/Src/tue_spi_adc.c.obj	5bc3016ff009c403
 3532	5527	8171141985879038	CMakeFiles/MM_control.dir/Core/Src/tue_dc.c.obj	dde29629e340cd2e
-3194	5729	8171141982490803	CMakeFiles/MM_control.dir/Core/Src/tue_usb_binary.c.obj	127bef1e550ab4d2
+151	3453	8173895313528303	CMakeFiles/MM_control.dir/Core/Src/tue_usb_binary.c.obj	127bef1e550ab4d2
 3636	6066	8171141986921269	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_tim.c.obj	de9977e658d6b86f
 4710	6619	8171141997666203	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_tim_ex.c.obj	58dc6b9b823220c7
 5239	6927	8171142002957603	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_pcd_ex.c.obj	d97683e0a7e2cbe2
@@ -65,4 +65,4 @@
 9568	10482	8171142046246908	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/tasks.c.obj	69f0c895d54a1b55
 9853	10491	8171142049093460	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F/port.c.obj	bd22b609bac88a37
 9792	11223	8171142048485478	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2/cmsis_os2.c.obj	415610da7442d102
-11224	12539	8171142062801485	MM_control.elf	ea23e142d4eec8af
+3608	7514	8173895348111619	MM_control.elf	ea23e142d4eec8af

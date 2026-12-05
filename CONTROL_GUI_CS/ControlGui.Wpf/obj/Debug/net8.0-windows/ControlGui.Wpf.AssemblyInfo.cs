@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("ControlGui.Wpf")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+1b36bfbcb2cab9000d3c2b827d19554000ad6bdb")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+56fc84923eb250377fbd9b537e1d224057273ce4")]
 [assembly: System.Reflection.AssemblyProductAttribute("ControlGui.Wpf")]
 [assembly: System.Reflection.AssemblyTitleAttribute("ControlGui.Wpf")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
