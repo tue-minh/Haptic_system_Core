@@ -28,8 +28,11 @@
       "Shell(git clean *)",
       "Shell(git restore *)",
       "Shell(git checkout -- *)",
-      "Read(~/**)",
-      "Edit(~/**)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.gnupg/**)",
+      "Read(~/.gemini/**)",
+      "Edit(~/.gemini/**)",
       "Edit(.commandcode/settings.json)"
     ],
     "deny": [

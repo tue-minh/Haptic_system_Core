@@ -31,7 +31,7 @@
                     </StackPanel>
                 </GroupBox>
 
-                <GroupBox Header="Excitation Signal u(t) = u0 + ua·sin(φ(t))" FontWeight="Bold" Margin="0,0,0,8">
+                <GroupBox Header="Excitation Signal (Sine / Chirp / Step)" FontWeight="Bold" Margin="0,0,0,8">
                     <Grid Margin="6">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="135"/>
@@ -50,10 +50,13 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
                         <TextBlock Grid.Row="0" Grid.Column="0" Text="Target Channel:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <ComboBox x:Name="CboChannel" Grid.Row="0" Grid.Column="1" Margin="0,3" FontWeight="Normal">
+                        <ComboBox x:Name="CboChannel" Grid.Row="0" Grid.Column="1" Margin="0,3" FontWeight="Normal" SelectionChanged="OnParamChanged">
                             <ComboBoxItem Content="Ch 0 — A (Tip)" Tag="0" IsSelected="True"/>
                             <ComboBoxItem Content="Ch 1 — B (Mid)" Tag="1"/>
                             <ComboBoxItem Content="Ch 2 — C (Base)" Tag="2"/>
@@ -66,17 +69,18 @@
                         <ComboBox x:Name="CboSweepMode" Grid.Row="1" Grid.Column="1" Margin="0,3" FontWeight="Normal" SelectionChanged="OnParamChanged">
                             <ComboBoxItem Content="Stepped-Sine (Paper Sec. III-A-2)" Tag="stepped" IsSelected="True"/>
                             <ComboBoxItem Content="Continuous Log-Chirp (T sec)" Tag="chirp"/>
+                            <ComboBoxItem Content="Step Response (Charge / Discharge)" Tag="step"/>
                         </ComboBox>
 
                         <TextBlock Grid.Row="2" Grid.Column="0" Text="Bias u0 / Amp ua (%):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <Grid Grid.Row="2" Grid.Column="1" Margin="0,3">
+                        <Grid x:Name="PanelSineExc" Grid.Row="2" Grid.Column="1" Margin="0,3">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="6"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
-                            <TextBox x:Name="TxtU0" Grid.Column="0" Text="50.0" FontWeight="Normal" ToolTip="Bias u0 (%)"/>
-                            <TextBox x:Name="TxtUa" Grid.Column="2" Text="25.0" FontWeight="Normal" ToolTip="Amplitude ua (%)"/>
+                            <TextBox x:Name="TxtU0" Grid.Column="0" Text="50.0" FontWeight="Normal" TextChanged="OnParamTextChanged" ToolTip="Bias u0 (%)"/>
+                            <TextBox x:Name="TxtUa" Grid.Column="2" Text="25.0" FontWeight="Normal" TextChanged="OnParamTextChanged" ToolTip="Amplitude ua (%)"/>
                         </Grid>
 
                         <TextBlock Grid.Row="3" Grid.Column="0" Text="Freq Grid:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
@@ -136,9 +140,45 @@
                             <TextBox x:Name="TxtSettle" Grid.Column="2" Text="2" FontWeight="Normal" TextChanged="OnParamTextChanged" ToolTip="Settle cycles before measuring"/>
                         </Grid>
 
-                        <TextBlock x:Name="TxtSchedulePreview" Grid.Row="9" Grid.ColumnSpan="2" Text="Est: ---" FontSize="11" Foreground="#1565C0" FontWeight="Normal" TextWrapping="Wrap" Margin="0,3,0,2"/>
+                        <TextBlock x:Name="TxtStepLowLbl" Grid.Row="9" Grid.Column="0" Text="u_low / u_high (%):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
+                        <Grid x:Name="PanelStepLowHigh" Grid.Row="9" Grid.Column="1" Margin="0,3">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="6"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="TxtStepLow" Grid.Column="0" Text="0.0" FontWeight="Normal" TextChanged="OnParamTextChanged" ToolTip="Low level u_low (%) - discharge target"/>
+                            <TextBox x:Name="TxtStepHigh" Grid.Column="2" Text="80.0" FontWeight="Normal" TextChanged="OnParamTextChanged" ToolTip="High level u_high (%) - charge target"/>
+                        </Grid>
 
-                        <CheckBox x:Name="ChkZeroOthers" Grid.Row="10" Grid.ColumnSpan="2" Content="Hold inactive channels at 0% (uncheck = u0%)" IsChecked="True" FontWeight="Normal" Margin="0,4,0,2"/>
+                        <TextBlock x:Name="TxtStepPreLbl" Grid.Row="10" Grid.Column="0" Text="Pre / High / Low (s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
+                        <Grid x:Name="PanelStepTimes" Grid.Row="10" Grid.Column="1" Margin="0,3">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="4"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="4"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="TxtStepPre" Grid.Column="0" Text="1.5" FontWeight="Normal" TextChanged="OnParamTextChanged" ToolTip="Pre-settle at u_low (s)"/>
+                            <TextBox x:Name="TxtStepHighSec" Grid.Column="2" Text="3.0" FontWeight="Normal" TextChanged="OnParamTextChanged" ToolTip="Charge (high) hold duration (s)"/>
+                            <TextBox x:Name="TxtStepLowSec" Grid.Column="4" Text="3.0" FontWeight="Normal" TextChanged="OnParamTextChanged" ToolTip="Discharge (low) hold duration (s)"/>
+                        </Grid>
+
+                        <TextBlock Grid.Row="11" Grid.Column="0" Text="Repeat # / Repeats:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
+                        <Grid Grid.Row="11" Grid.Column="1" Margin="0,3">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="6"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="TxtRepeatIdx" Grid.Column="0" Text="1" FontWeight="Normal" TextChanged="OnParamTextChanged" ToolTip="Repeat index for this run (all modes; tags file/meta)"/>
+                            <TextBox x:Name="TxtStepRepeats" Grid.Column="2" Text="3" FontWeight="Normal" TextChanged="OnParamTextChanged" ToolTip="Number of charge/discharge repeats (step mode)"/>
+                        </Grid>
+
+                        <TextBlock x:Name="TxtSchedulePreview" Grid.Row="12" Grid.ColumnSpan="2" Text="Est: ---" FontSize="11" Foreground="#1565C0" FontWeight="Normal" TextWrapping="Wrap" Margin="0,3,0,2"/>
+
+                        <CheckBox x:Name="ChkZeroOthers" Grid.Row="13" Grid.ColumnSpan="2" Content="Hold inactive channels at 0% (uncheck = u0%)" IsChecked="True" FontWeight="Normal" Margin="0,4,0,2"/>
                     </Grid>
                 </GroupBox>
 
@@ -185,7 +225,7 @@
                             <TextBox x:Name="TxtDbPath" Grid.Column="0" FontWeight="Normal" Margin="0,0,6,0"/>
                             <Button x:Name="BtnBrowseDb" Grid.Column="1" Content="..." Width="30" Click="OnBrowseDb" FontWeight="Normal"/>
                         </Grid>
-                        <TextBlock Text="Tables: experiment_meta, samples, bode_summary" FontSize="11" Foreground="#616161" FontWeight="Normal" Margin="0,4,0,0"/>
+                        <TextBlock Text="Tables: experiment_meta, samples, bode_summary, step_summary" FontSize="11" Foreground="#616161" FontWeight="Normal" Margin="0,4,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
                 </GroupBox>
 
@@ -224,7 +264,7 @@
 
             <GridSplitter Grid.Row="1" Height="4" HorizontalAlignment="Stretch" Background="#E0E0E0"/>
 
-            <GroupBox Grid.Row="2" Header="Bode Magnitude M(f) (dB) vs Frequency (Hz) — Dashed = -3 dB" FontWeight="Bold">
+            <GroupBox x:Name="GrpBode" Grid.Row="2" Header="Bode Magnitude M(f) (dB) vs Frequency (Hz) — Dashed = -3 dB" FontWeight="Bold">
                 <Border Background="#FFFFFF" BorderBrush="#E0E0E0" BorderThickness="1" Margin="4">
                     <Canvas x:Name="CanvasBode" ClipToBounds="True" SizeChanged="OnCanvasSizeChanged"/>
                 </Border>
@@ -232,18 +272,8 @@
 
             <GridSplitter Grid.Row="3" Height="4" HorizontalAlignment="Stretch" Background="#E0E0E0"/>
 
-            <GroupBox Grid.Row="4" Header="Bode Summary Table (saved to SQLite bode_summary)" FontWeight="Bold">
-                <DataGrid x:Name="GridBode" AutoGenerateColumns="False" IsReadOnly="True" FontWeight="Normal" FontFamily="Consolas" FontSize="11" Margin="2">
-                    <DataGrid.Columns>
-                        <DataGridTextColumn Header="Step" Binding="{Binding StepIdx}" Width="55"/>
-                        <DataGridTextColumn Header="Freq (Hz)" Binding="{Binding FreqHz, StringFormat=F2}" Width="90"/>
-                        <DataGridTextColumn Header="Amp (mV)" Binding="{Binding AmpMv, StringFormat=F2}" Width="100"/>
-                        <DataGridTextColumn Header="Mag (dB)" Binding="{Binding MagDb, StringFormat=F2}" Width="95"/>
-                        <DataGridTextColumn Header="Phase (deg)" Binding="{Binding PhaseDeg, StringFormat=F1}" Width="105"/>
-                        <DataGridTextColumn Header="DC (mV)" Binding="{Binding DcOffsetMv, StringFormat=F1}" Width="95"/>
-                        <DataGridTextColumn Header="Samples" Binding="{Binding NSamples}" Width="80"/>
-                    </DataGrid.Columns>
-                </DataGrid>
+            <GroupBox x:Name="GrpSummary" Grid.Row="4" Header="Bode Summary Table (saved to SQLite bode_summary)" FontWeight="Bold">
+                <DataGrid x:Name="GridBode" AutoGenerateColumns="False" IsReadOnly="True" FontWeight="Normal" FontFamily="Consolas" FontSize="11" Margin="2"/>
             </GroupBox>
         </Grid>
     </Grid>

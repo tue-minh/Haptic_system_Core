@@ -135,6 +135,8 @@
                                 <ComboBoxItem Content="Close → Z- → Return Z → Release" Tag="z_minus"/>
                                 <ComboBoxItem Content="Close → X+ → Return X → Release" Tag="x_plus"/>
                                 <ComboBoxItem Content="Close → Y+ → Return Y → Release" Tag="y_plus"/>
+                                <ComboBoxItem Content="Close → X- → Return X → Release" Tag="x_minus"/>
+                                <ComboBoxItem Content="Close → Y- → Return Y → Release" Tag="y_minus"/>
                             </ComboBox>
                         </Grid>
 
@@ -191,6 +193,8 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
                         <TextBlock Grid.Row="0" Grid.Column="0" Text="Sample rate (Hz):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
@@ -206,12 +210,28 @@
                         <TextBlock Grid.Row="1" Grid.Column="0" Text="ADC Vref (mV):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
                         <TextBox Grid.Row="1" Grid.Column="1" x:Name="TxtVref" Text="3300" Margin="0,3" FontWeight="Normal"/>
 
-                        <TextBlock Grid.Row="2" Grid.Column="0" Text="SQLite DB:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" x:Name="TxtDbPath" Margin="0,3" FontWeight="Normal"/>
-                        <Button Grid.Row="2" Grid.Column="3" Content="..." Width="30" HorizontalAlignment="Left" Margin="6,3,0,3" Click="OnBrowseDb" FontWeight="Normal"/>
+                        <TextBlock Grid.Row="1" Grid.Column="2" Text="Repeat #:" VerticalAlignment="Center" FontWeight="Normal" Margin="8,3,0,3"/>
+                        <TextBox Grid.Row="1" Grid.Column="3" x:Name="TxtRepeat" Text="1" Margin="0,3" FontWeight="Normal"
+                                 TextChanged="OnRepeatOrChamberChanged"/>
 
-                        <TextBlock Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="4"
-                                   Text="Tables: experiment_meta, samples (all 5 valve ADC channels + both PaXini metrics), transition_summary"
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Chamber:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
+                        <ComboBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" x:Name="CboChamber" Margin="0,3" FontWeight="Normal"
+                                  SelectionChanged="OnChamberChanged">
+                            <ComboBoxItem Content="Auto" Tag="Auto" IsSelected="True"/>
+                            <ComboBoxItem Content="A_Tip" Tag="A_Tip"/>
+                            <ComboBoxItem Content="B_Mid" Tag="B_Mid"/>
+                            <ComboBoxItem Content="C_Base" Tag="C_Base"/>
+                            <ComboBoxItem Content="D_Left" Tag="D_Left"/>
+                            <ComboBoxItem Content="E_Right" Tag="E_Right"/>
+                        </ComboBox>
+
+                        <TextBlock Grid.Row="3" Grid.Column="0" Text="SQLite DB:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
+                        <TextBox Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" x:Name="TxtDbPath" Margin="0,3" FontWeight="Normal"
+                                 TextChanged="OnDbPathTextChanged"/>
+                        <Button Grid.Row="3" Grid.Column="3" Content="..." Width="30" HorizontalAlignment="Left" Margin="6,3,0,3" Click="OnBrowseDb" FontWeight="Normal"/>
+
+                        <TextBlock Grid.Row="4" Grid.Column="0" Grid.ColumnSpan="4"
+                                   Text="Tables: experiment_meta, samples (5 valve ADC channels, valve command cmd_byte/force/pct A..E, CNC step_x/y/z + both PaXini metrics), transition_summary"
                                    FontSize="11" Foreground="#616161" FontWeight="Normal" TextWrapping="Wrap" Margin="0,4,0,0"/>
                     </Grid>
                 </GroupBox>

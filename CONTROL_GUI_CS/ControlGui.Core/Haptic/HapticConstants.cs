@@ -95,5 +95,27 @@ namespace ControlGui.Core.Haptic
             new("D", "Left flank (+X)", -7.0, 11.0),
             new("E", "Right flank (-X)", 7.0, 11.0),
         };
+
+        /// <summary>
+        /// Maps logical valve index (0=A, 1=B, 2=C, 3=D, 4=E) to the physical STM32-Slave
+        /// ADC channel wired to that valve (1:1 standard order: A->0, B->1, C->2, D->3, E->4).
+        /// </summary>
+        public static readonly int[] AdcChannelForValve = { 0, 1, 2, 3, 4 };
+
+        public static int GetAdcChannelForValve(int valveIdx)
+            => (valveIdx >= 0 && valveIdx < AdcChannelForValve.Length) ? AdcChannelForValve[valveIdx] : 0;
+
+        /// <summary>
+        /// Reorders a 5-channel array from physical STM32-Slave ADC order into logical valve order [A..E].
+        /// </summary>
+        public static void RemapAdcToValveOrder<T>(T[] physicalAdc, T[] logicalValveAdc)
+        {
+            int n = Math.Min(5, logicalValveAdc.Length);
+            for (int v = 0; v < n; v++)
+            {
+                int phys = AdcChannelForValve[v];
+                logicalValveAdc[v] = phys < physicalAdc.Length ? physicalAdc[phys] : default!;
+            }
+        }
     }
 }

@@ -52,10 +52,18 @@ public partial class App : Application
             e.Args,
             a => string.Equals(a, "--sup-ring", StringComparison.OrdinalIgnoreCase));
 
+        bool staticCalibration = Array.Exists(
+            e.Args,
+            a => string.Equals(a, "--static-calibration", StringComparison.OrdinalIgnoreCase));
+
         Window win;
         if (bandwidthOnly)
         {
             win = new BandwidthExperimentWindow(() => null) { WindowStartupLocation = WindowStartupLocation.CenterScreen };
+        }
+        else if (staticCalibration)
+        {
+            win = new StaticCalibrationWindow(() => null) { WindowStartupLocation = WindowStartupLocation.CenterScreen };
         }
         else if (gripperTransition || gripperMotion)
         {

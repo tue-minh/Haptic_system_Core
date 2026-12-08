@@ -15,7 +15,8 @@ namespace ControlGui.Core.Haptic
     public enum BandwidthSweepMode
     {
         SteppedSine = 0,
-        Chirp = 1
+        Chirp = 1,
+        StepResponse = 2
     }
 
     public enum SteppedTimingMode
@@ -47,6 +48,16 @@ namespace ControlGui.Core.Haptic
         public double[] FrequenciesHz { get; init; } = BandwidthExperimentRunner.BuildLogSpacedFrequencies(0.1, 10.0, 25, false);
         public int CyclesPerFreq { get; init; } = 10;
         public int SettleCycles { get; init; } = 2;
+
+        // Step Response (Charge & Discharge) parameters
+        public double StepLowPercent { get; init; } = 0.0;
+        public double StepHighPercent { get; init; } = 80.0;
+        public double StepPreSec { get; init; } = 1.5;
+        public double StepHighSec { get; init; } = 3.0;
+        public double StepLowSec { get; init; } = 3.0;
+        public int StepRepeats { get; init; } = 3;
+        public int RepeatIndex { get; init; } = 1;
+
         public double SampleRateHz { get; init; } = 100.0;
         public byte SpiBusId { get; init; } = 1;
         public byte SpiCsIdx { get; init; } = 0;
@@ -75,6 +86,16 @@ namespace ControlGui.Core.Haptic
         double PhaseDeg,
         double MagDb,
         double DcOffsetMv
+    );
+
+    public record StepSummaryPoint(
+        int RepeatIdx,
+        double TdChargeSec,
+        double TauChargeSec,
+        double TdDischargeSec,
+        double TauDischargeSec,
+        double YLowMv,
+        double YHighMv
     );
 
     public record BandwidthExperimentStatus(
@@ -112,10 +133,12 @@ namespace ControlGui.Core.Haptic
 
         private readonly List<BandwidthSample> _liveRing = new(LiveCapacity);
         private readonly List<BodePoint> _bodePoints = new();
+        private readonly List<StepSummaryPoint> _stepPoints = new();
 
         private Thread? _runThread;
         private Thread? _dbThread;
         private volatile bool _bodeDirty = false;
+        private volatile bool _stepDirty = false;
         private BandwidthExperimentStatus _status;
 
         public BandwidthExperimentRunner(
@@ -132,9 +155,12 @@ namespace ControlGui.Core.Haptic
                 : _cfg.DbPath;
             _cfg = _cfg with { DbPath = Path.GetFullPath(dbPath) };
 
-            int initSteps = _cfg.SweepMode == BandwidthSweepMode.Chirp
-                ? Math.Clamp(_cfg.FreqPoints, 10, 120)
-                : _cfg.FrequenciesHz.Length;
+            int initSteps = _cfg.SweepMode switch
+            {
+                BandwidthSweepMode.Chirp => Math.Clamp(_cfg.FreqPoints, 10, 120),
+                BandwidthSweepMode.StepResponse => Math.Max(1, _cfg.StepRepeats),
+                _ => _cfg.FrequenciesHz.Length
+            };
 
             _status = new BandwidthExperimentStatus(
                 Running: false,
@@ -199,6 +225,11 @@ namespace ControlGui.Core.Haptic
             lock (_lock) return new List<BodePoint>(_bodePoints);
         }
 
+        public List<StepSummaryPoint> GetStepPoints()
+        {
+            lock (_lock) return new List<StepSummaryPoint>(_stepPoints);
+        }
+
         private void ExperimentLoop()
         {
             TimeBeginPeriod(1);
@@ -238,6 +269,8 @@ namespace ControlGui.Core.Haptic
 
                 if (_cfg.SweepMode == BandwidthSweepMode.Chirp)
                     RunChirpLoop(sampleRate, dt, activeCh, measureCh, state);
+                else if (_cfg.SweepMode == BandwidthSweepMode.StepResponse)
+                    RunStepResponseLoop(sampleRate, dt, activeCh, measureCh, state);
                 else
                     RunSteppedSineLoop(sampleRate, dt, activeCh, measureCh, state);
 
@@ -246,9 +279,14 @@ namespace ControlGui.Core.Haptic
                 _motor.WriteFrame(_encoder.Encode(zeroPayload));
 
                 double? fc;
-                lock (_lock)
+                if (_cfg.SweepMode == BandwidthSweepMode.StepResponse)
+                    fc = ComputeEquivalentFcFromStep(_stepPointsSnapshot());
+                else
                 {
-                    fc = ComputeBandwidthFcHz(_bodePoints);
+                    lock (_lock)
+                    {
+                        fc = ComputeBandwidthFcHz(_bodePoints);
+                    }
                 }
 
                 string finalState = _cts.IsCancellationRequested ? "stopped" : "completed";
@@ -455,6 +493,262 @@ namespace ControlGui.Core.Haptic
             }
         }
 
+        private void RunStepResponseLoop(double sampleRate, double dt, int activeCh, int measureCh, LoopCounters st)
+        {
+            double lowPct = Math.Clamp(Math.Min(_cfg.StepLowPercent, _cfg.StepHighPercent), 0.0, 100.0);
+            double highPct = Math.Clamp(Math.Max(_cfg.StepLowPercent, _cfg.StepHighPercent), 0.0, 100.0);
+            double preSec = Math.Max(0.0, _cfg.StepPreSec);
+            double highSec = Math.Max(0.05, _cfg.StepHighSec);
+            double lowSec = Math.Max(0.05, _cfg.StepLowSec);
+            int repeats = Math.Max(1, _cfg.StepRepeats);
+            int repeatIdx = Math.Max(1, _cfg.RepeatIndex);
+            double totalExpectedSec = Math.Max(0.1, ComputeStepDurationSec(_cfg));
+
+            SetStatus(s => s with { Running = true, State = "running", Error = "", TotalSteps = repeats });
+            _log($"[bandwidth] Started Step Response ({repeats} repeat{(repeats == 1 ? "" : "s")}, " +
+                 $"u_low={lowPct:F1}% / u_high={highPct:F1}%, pre={preSec:F2}s, high={highSec:F2}s, low={lowSec:F2}s, fs={sampleRate:F1} Hz) -> {_cfg.DbPath}");
+
+            var cycleT = new List<double>((int)((highSec + lowSec) * sampleRate) + 64);
+            var cycleY = new List<double>((int)((highSec + lowSec) * sampleRate) + 64);
+            var prevLowT = new List<double>((int)(Math.Max(preSec, lowSec) * sampleRate) + 32);
+            var prevLowY = new List<double>((int)(Math.Max(preSec, lowSec) * sampleRate) + 32);
+            double nextTickGlobal = st.GlobalSw.Elapsed.TotalSeconds;
+
+            // 1. Pre-settle at u_low (step_idx = 0, settling); capture samples into prevLow for cycle 1 baseline
+            RunStepPhase(lowPct, preSec, 0, true, activeCh, measureCh, dt,
+                st, ref nextTickGlobal, totalExpectedSec, 0, prevLowT, prevLowY, 0.0, out _, out _);
+
+            // 2. Charge (high) / Discharge (low) pairs
+            for (int r = 1; r <= repeats; r++)
+            {
+                if (_cts.IsCancellationRequested) break;
+
+                cycleT.Clear();
+                cycleY.Clear();
+
+                int upStepIdx = 2 * r - 1;
+                int downStepIdx = 2 * r;
+
+                double upStart = st.GlobalSw.Elapsed.TotalSeconds;
+                // Include recent pre-step baseline samples (expressed with t <= 0 relative to upStart)
+                // so ComputeStepCycleMetrics has a measured y_low before the rising edge.
+                for (int i = 0; i < prevLowT.Count; i++)
+                {
+                    cycleT.Add(prevLowT[i] - upStart);
+                    cycleY.Add(prevLowY[i]);
+                }
+
+                RunStepPhase(highPct, highSec, upStepIdx, false, activeCh, measureCh, dt,
+                    st, ref nextTickGlobal, totalExpectedSec, r, cycleT, cycleY, upStart, out _, out double upEnd);
+
+                prevLowT.Clear();
+                prevLowY.Clear();
+                int disStartIdx = cycleT.Count;
+                RunStepPhase(lowPct, lowSec, downStepIdx, false, activeCh, measureCh, dt,
+                    st, ref nextTickGlobal, totalExpectedSec, r, cycleT, cycleY, upStart, out _, out double downEnd);
+
+                // Keep global timestamps of this low phase as the baseline buffer for the next repeat
+                for (int i = disStartIdx; i < cycleT.Count; i++)
+                {
+                    prevLowT.Add(upStart + cycleT[i]);
+                    prevLowY.Add(cycleY[i]);
+                }
+
+                // cycleT is relative to the cycle start (upStart), so express boundaries relatively.
+                double tUpStartRel = 0.0;
+                double tDownStartRel = upEnd - upStart;
+                double tEndRel = downEnd - upStart;
+
+                ComputeStepCycleMetrics(cycleT, cycleY, tUpStartRel, tDownStartRel, tEndRel, out StepSummaryPoint? point, r);
+                if (point != null)
+                {
+                    lock (_lock) _stepPoints.Add(point);
+                    _stepDirty = true;
+
+                    string fmt(double v) => double.IsNaN(v) ? "NaN" : v.ToString("F4", CultureInfo.InvariantCulture);
+                    _log($"[bandwidth] step run#{repeatIdx} cycle {r}: Td_c={fmt(point.TdChargeSec)}s tau_c={fmt(point.TauChargeSec)}s | " +
+                         $"Td_d={fmt(point.TdDischargeSec)}s tau_d={fmt(point.TauDischargeSec)}s | y_low={point.YLowMv:F1} y_high={point.YHighMv:F1} mV");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Drives one constant-u phase of the step-response sequence, sampling into the shared
+        /// cycle buffers when they are supplied. Reported times are relative to the supplied
+        /// <paramref name="cycleStartGlobal"/> so charge and discharge phases share one time axis.
+        /// </summary>
+        private void RunStepPhase(
+            double uPct,
+            double durSec,
+            int stepIdx,
+            bool isSettling,
+            int activeCh,
+            int measureCh,
+            double dt,
+            LoopCounters st,
+            ref double nextTickGlobal,
+            double totalExpectedSec,
+            int repeatIdx,
+            List<double>? cycleT,
+            List<double>? cycleY,
+            double cycleStartGlobal,
+            out double startGlobal,
+            out double endGlobal)
+        {
+            startGlobal = st.GlobalSw.Elapsed.TotalSeconds;
+            endGlobal = startGlobal + durSec;
+            if (nextTickGlobal < startGlobal) nextTickGlobal = startGlobal;
+
+            while (st.GlobalSw.Elapsed.TotalSeconds < endGlobal && !_cts.IsCancellationRequested)
+            {
+                double tGlobal = st.GlobalSw.Elapsed.TotalSeconds;
+                double tRel = tGlobal - cycleStartGlobal;
+                var sample = SendAndSample(activeCh, uPct, tGlobal, 0.0, stepIdx, isSettling, st);
+                if (sample != null && cycleT != null && cycleY != null)
+                {
+                    cycleT.Add(tRel);
+                    cycleY.Add(sample.Mv[measureCh]);
+                }
+
+                UpdateLoopStatus(Math.Max(0, repeatIdx), 0.0, tGlobal / totalExpectedSec, st);
+                nextTickGlobal += dt;
+                WaitForNextTick(st.GlobalSw, nextTickGlobal);
+            }
+
+            endGlobal = st.GlobalSw.Elapsed.TotalSeconds;
+        }
+
+        /// <summary>
+        /// Computes dead-time and time-constant for a single charge/discharge cycle from
+        /// uniformly-sampled data. Times are expressed relative to the cycle start (t=0 at charge).
+        /// </summary>
+        public static void ComputeStepCycleMetrics(
+            IReadOnlyList<double> tSec,
+            IReadOnlyList<double> yMv,
+            double tUpStart,
+            double tDownStart,
+            double tEnd,
+            out StepSummaryPoint? point,
+            int repeatIdx = 1)
+        {
+            point = null;
+            int n = Math.Min(tSec.Count, yMv.Count);
+            if (n < 8) return;
+
+            double upWin = Math.Max(1e-6, tDownStart - tUpStart);
+            double downWin = Math.Max(1e-6, tEnd - tDownStart);
+
+            // Baseline just before the charge step (tail of pre-step / previous low phase).
+            double lowTailStart = tUpStart - Math.Min(0.2 * upWin, 0.4 * upWin);
+            double yLow = MeanInWindow(tSec, yMv, n, lowTailStart, tUpStart);
+            if (double.IsNaN(yLow)) yLow = MeanInWindow(tSec, yMv, n, tUpStart - upWin, tUpStart);
+
+            // Plateau at the end of the high phase (last 20%).
+            double highTailStart = tDownStart - 0.2 * upWin;
+            double yHigh = MeanInWindow(tSec, yMv, n, highTailStart, tDownStart);
+            if (double.IsNaN(yHigh)) return;
+
+            // Low level after discharge (last 20% of the low phase).
+            double lowAfterStart = tEnd - 0.2 * downWin;
+            double yLowAfter = MeanInWindow(tSec, yMv, n, lowAfterStart, tEnd);
+            if (double.IsNaN(yLowAfter)) yLowAfter = yLow;
+
+            double warn = 1e-3;
+            double amp = yHigh - yLow;
+            double ampDown = yHigh - yLowAfter;
+
+            double tdCharge = double.NaN;
+            double tauCharge = double.NaN;
+            if (amp > warn)
+            {
+                double y10 = yLow + 0.10 * amp;
+                double y63 = yLow + 0.632 * amp;
+                double t10 = CrossTime(tSec, yMv, n, tUpStart, tDownStart, y10, rising: true);
+                double t63 = CrossTime(tSec, yMv, n, tUpStart, tDownStart, y63, rising: true);
+                if (!double.IsNaN(t10)) tdCharge = Math.Max(0.0, t10 - tUpStart);
+                if (!double.IsNaN(t10) && !double.IsNaN(t63)) tauCharge = Math.Max(0.0, t63 - t10);
+            }
+
+            double tdDischarge = double.NaN;
+            double tauDischarge = double.NaN;
+            if (ampDown > warn)
+            {
+                double y10d = yHigh - 0.10 * ampDown;
+                double y63d = yHigh - 0.632 * ampDown;
+                double t10d = CrossTime(tSec, yMv, n, tDownStart, tEnd, y10d, rising: false);
+                double t63d = CrossTime(tSec, yMv, n, tDownStart, tEnd, y63d, rising: false);
+                if (!double.IsNaN(t10d)) tdDischarge = Math.Max(0.0, t10d - tDownStart);
+                if (!double.IsNaN(t10d) && !double.IsNaN(t63d)) tauDischarge = Math.Max(0.0, t63d - t10d);
+            }
+
+            point = new StepSummaryPoint(repeatIdx, tdCharge, tauCharge, tdDischarge, tauDischarge, yLow, yHigh);
+        }
+
+        private static double MeanInWindow(IReadOnlyList<double> t, IReadOnlyList<double> y, int n, double t0, double t1)
+        {
+            double sum = 0.0;
+            int cnt = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (t[i] >= t0 && t[i] <= t1)
+                {
+                    sum += y[i];
+                    cnt++;
+                }
+            }
+            return cnt > 0 ? sum / cnt : double.NaN;
+        }
+
+        /// <summary>
+        /// Finds the first time in [t0, t1] where the signal crosses the level, linearly interpolating
+        /// between the two bracketing samples. Returns NaN if never crossed.
+        /// </summary>
+        private static double CrossTime(IReadOnlyList<double> t, IReadOnlyList<double> y, int n, double t0, double t1, double level, bool rising)
+        {
+            int first = -1;
+            for (int i = 0; i < n; i++)
+            {
+                if (t[i] >= t0) { first = i; break; }
+            }
+            if (first < 0) return double.NaN;
+
+            for (int i = first + 1; i < n && t[i] <= t1; i++)
+            {
+                double yPrev = y[i - 1];
+                double yCur = y[i];
+                bool crossed = rising
+                    ? (yPrev < level && yCur >= level)
+                    : (yPrev > level && yCur <= level);
+                if (crossed)
+                {
+                    double dy = yCur - yPrev;
+                    if (Math.Abs(dy) < 1e-12) return t[i];
+                    double frac = (level - yPrev) / dy;
+                    return t[i - 1] + frac * (t[i] - t[i - 1]);
+                }
+            }
+            return double.NaN;
+        }
+
+        private List<StepSummaryPoint> _stepPointsSnapshot()
+        {
+            lock (_lock) return new List<StepSummaryPoint>(_stepPoints);
+        }
+
+        /// <summary>
+        /// First-order equivalent -3 dB frequency from the mean charge time constant: fc = ln(2) / (2π·τ).
+        /// </summary>
+        public static double? ComputeEquivalentFcFromStep(IReadOnlyList<StepSummaryPoint> points)
+        {
+            var taus = points
+                .Where(p => !double.IsNaN(p.TauChargeSec) && p.TauChargeSec > 1e-6)
+                .Select(p => p.TauChargeSec)
+                .ToList();
+            if (taus.Count == 0) return null;
+            double meanTau = taus.Average();
+            return Math.Log(2.0) / (2.0 * Math.PI * meanTau);
+        }
+
         private BandwidthSample? SendAndSample(
             int activeCh,
             double uPct,
@@ -483,7 +777,7 @@ namespace ControlGui.Core.Haptic
                 var res = _motor.ReadSpiAdcChannelsDirect(_cfg.SpiCsIdx, 0.04);
                 if (res.HasValue)
                 {
-                    raw = res.Value.Channels;
+                    HapticConstants.RemapAdcToValveOrder(res.Value.Channels, raw);
                     for (int c = 0; c < 5; c++)
                         mv[c] = raw[c] * _cfg.VrefMv / 4095.0;
                     readOk = true;
@@ -658,7 +952,22 @@ namespace ControlGui.Core.Haptic
         {
             if (cfg.SweepMode == BandwidthSweepMode.Chirp)
                 return Math.Max(5.0, cfg.TotalDurationSec);
+            if (cfg.SweepMode == BandwidthSweepMode.StepResponse)
+                return ComputeStepDurationSec(cfg);
             return BuildSteppedSchedule(cfg).Sum(s => s.SettleSec + s.MeasureSec);
+        }
+
+        /// <summary>
+        /// Total wall-clock duration of a Step Response run: pre-settle plus every repeat's
+        /// charge (high) and discharge (low) phase.
+        /// </summary>
+        public static double ComputeStepDurationSec(BandwidthExperimentConfig cfg)
+        {
+            int reps = Math.Max(1, cfg.StepRepeats);
+            double pre = Math.Max(0.0, cfg.StepPreSec);
+            double high = Math.Max(0.0, cfg.StepHighSec);
+            double low = Math.Max(0.0, cfg.StepLowSec);
+            return pre + reps * (high + low);
         }
 
         public static double ChirpInstantFreq(double tChirp, double f0, double f1, double chirpDur)
@@ -920,6 +1229,15 @@ namespace ControlGui.Core.Haptic
                     phase_deg REAL NOT NULL,
                     mag_db REAL NOT NULL,
                     dc_offset_mv REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS step_summary (
+                    repeat_idx INTEGER PRIMARY KEY,
+                    td_charge_s REAL,
+                    tau_charge_s REAL,
+                    td_discharge_s REAL,
+                    tau_discharge_s REAL,
+                    y_low_mv REAL,
+                    y_high_mv REAL
                 );";
             cmd.ExecuteNonQuery();
 
@@ -930,11 +1248,19 @@ namespace ControlGui.Core.Haptic
             double totalDur = Math.Max(5.0, _cfg.TotalDurationSec);
             double preSettleSec = Math.Clamp(_cfg.ChirpSettleSec, 0.0, totalDur * 0.25);
 
+            string sweepModeStr = _cfg.SweepMode switch
+            {
+                BandwidthSweepMode.Chirp => "chirp",
+                BandwidthSweepMode.StepResponse => "step_response",
+                _ => "stepped_sine"
+            };
+
             var meta = new Dictionary<string, string>
             {
                 ["created_iso"] = DateTime.UtcNow.ToString("O"),
                 ["channel_index"] = _cfg.ChannelIndex.ToString(CultureInfo.InvariantCulture),
-                ["sweep_mode"] = _cfg.SweepMode == BandwidthSweepMode.Chirp ? "chirp" : "stepped_sine",
+                ["sweep_mode"] = sweepModeStr,
+                ["repeat_idx"] = _cfg.RepeatIndex.ToString(CultureInfo.InvariantCulture),
                 ["timing_mode"] = _cfg.TimingMode == SteppedTimingMode.TotalDurationSec ? "total_duration" : "fixed_cycles",
                 ["total_duration_sec"] = totalDur.ToString(CultureInfo.InvariantCulture),
                 ["freq_min_hz"] = fMin.ToString(CultureInfo.InvariantCulture),
@@ -949,6 +1275,12 @@ namespace ControlGui.Core.Haptic
                 ["frequencies_hz"] = string.Join(",", _cfg.FrequenciesHz.Select(f => f.ToString(CultureInfo.InvariantCulture))),
                 ["cycles_per_freq"] = _cfg.CyclesPerFreq.ToString(CultureInfo.InvariantCulture),
                 ["settle_cycles"] = _cfg.SettleCycles.ToString(CultureInfo.InvariantCulture),
+                ["step_low_pct"] = _cfg.StepLowPercent.ToString(CultureInfo.InvariantCulture),
+                ["step_high_pct"] = _cfg.StepHighPercent.ToString(CultureInfo.InvariantCulture),
+                ["step_pre_sec"] = _cfg.StepPreSec.ToString(CultureInfo.InvariantCulture),
+                ["step_high_sec"] = _cfg.StepHighSec.ToString(CultureInfo.InvariantCulture),
+                ["step_low_sec"] = _cfg.StepLowSec.ToString(CultureInfo.InvariantCulture),
+                ["step_repeats"] = _cfg.StepRepeats.ToString(CultureInfo.InvariantCulture),
                 ["sample_rate_hz"] = _cfg.SampleRateHz.ToString(CultureInfo.InvariantCulture),
                 ["spi_bus_id"] = _cfg.SpiBusId.ToString(CultureInfo.InvariantCulture),
                 ["spi_cs_idx"] = _cfg.SpiCsIdx.ToString(CultureInfo.InvariantCulture),
@@ -1028,12 +1360,24 @@ namespace ControlGui.Core.Haptic
                     _bodeDirty = false;
                     FlushBodeSummary(conn);
                 }
+
+                if (_stepDirty)
+                {
+                    _stepDirty = false;
+                    FlushStepSummary(conn);
+                }
             }
 
             if (_bodeDirty)
             {
                 _bodeDirty = false;
                 FlushBodeSummary(conn);
+            }
+
+            if (_stepDirty)
+            {
+                _stepDirty = false;
+                FlushStepSummary(conn);
             }
         }
 
@@ -1068,6 +1412,35 @@ namespace ControlGui.Core.Haptic
             }
             tx.Commit();
         }
+
+        private void FlushStepSummary(SqliteConnection conn)
+        {
+            List<StepSummaryPoint> copy;
+            lock (_lock) copy = new List<StepSummaryPoint>(_stepPoints);
+            if (copy.Count == 0) return;
+
+            using var tx = conn.BeginTransaction();
+            foreach (var p in copy)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
+                    INSERT OR REPLACE INTO step_summary
+                    (repeat_idx, td_charge_s, tau_charge_s, td_discharge_s, tau_discharge_s, y_low_mv, y_high_mv)
+                    VALUES ($rep, $tdc, $tauc, $tdd, $taud, $ylow, $yhigh);";
+                cmd.Parameters.AddWithValue("$rep", p.RepeatIdx);
+                cmd.Parameters.AddWithValue("$tdc", DbDouble(p.TdChargeSec));
+                cmd.Parameters.AddWithValue("$tauc", DbDouble(p.TauChargeSec));
+                cmd.Parameters.AddWithValue("$tdd", DbDouble(p.TdDischargeSec));
+                cmd.Parameters.AddWithValue("$taud", DbDouble(p.TauDischargeSec));
+                cmd.Parameters.AddWithValue("$ylow", DbDouble(p.YLowMv));
+                cmd.Parameters.AddWithValue("$yhigh", DbDouble(p.YHighMv));
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+
+        private static object DbDouble(double v) => double.IsNaN(v) ? DBNull.Value : v;
 
         private void SetStatus(Func<BandwidthExperimentStatus, BandwidthExperimentStatus> fn)
         {

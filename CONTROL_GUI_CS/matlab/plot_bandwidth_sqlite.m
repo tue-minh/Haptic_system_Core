@@ -10,6 +10,12 @@
 %   plot_bandwidth_sqlite('Valve_A.db')                      % single file (detailed + 2nd-order fit + C# summary)
 %   plot_bandwidth_sqlite({'Valve_A.db', 'Valve_B.db', ...}) % multiple files in one chart
 %   plot_bandwidth_sqlite('Valve_A.db', 'Valve_B.db', ...)   % varargin multiple files in one chart
+%
+% Experiment 1b supports three acquisition modes, all auto-detected per file:
+%   * stepped_sine / chirp -> Bode magnitude & phase (grouped by channel + ua amplitude, mean +/- SD
+%     across repeats), with Table III (fc, Td, tau, charge delay, discharge delay).
+%   * step_response        -> charge/discharge step response overlay across repeats, with Td/tau
+%     (mean +/- SD) and the same Table III.
 
 function plot_bandwidth_sqlite(varargin)
     dbPaths = localResolveDbPaths(varargin{:});
@@ -27,14 +33,27 @@ function plot_bandwidth_sqlite(varargin)
         results{i} = localProcessDb(dbPaths{i});
     end
 
-    % Single-file detailed mode (keeps 2nd-order fit & C# GUI summary comparison)
-    if nFiles == 1
-        localPlotSingle(results{1});
-        return;
+    % Partition into frequency-sweep vs step-response files
+    isStep = cellfun(@(r) strcmpi(r.sweepMode, 'step_response'), results);
+    freqResults = results(~isStep);
+    stepResults = results(isStep);
+
+    if ~isempty(freqResults)
+        if numel(freqResults) == 1
+            localPlotSingle(freqResults{1});
+        else
+            localPlotMulti(freqResults);
+            localPlotMultiBodeGrouped(freqResults);
+        end
     end
 
-    % Multi-file mode: plot all valves together in the same Time-Domain & Bode charts
-    localPlotMulti(results);
+    if ~isempty(stepResults)
+        localPlotStepResults(stepResults);
+    end
+
+    if ~isempty(freqResults) || ~isempty(stepResults)
+        localPrintCombinedTableIII(freqResults, stepResults);
+    end
 end
 
 function dbPaths = localResolveDbPaths(varargin)
@@ -43,19 +62,6 @@ function dbPaths = localResolveDbPaths(varargin)
     defaultRecDir = fullfile(thisDir, '..', 'ControlGui.Wpf', 'recordings');
 
     if nargin == 0
-        % Auto-detect Valve_A.db .. Valve_E.db in ../ControlGui.Wpf/recordings
-        letters = {'A', 'B', 'C', 'D', 'E'};
-        autoList = {};
-        for k = 1:numel(letters)
-            cand = fullfile(defaultRecDir, sprintf('Valve_%s.db', letters{k}));
-            if isfile(cand)
-                autoList{end+1} = cand; %#ok<AGROW>
-            end
-        end
-        if ~isempty(autoList)
-            dbPaths = autoList;
-            return;
-        end
         dbPaths = localPickFiles(defaultRecDir);
         return;
     end
@@ -166,6 +172,54 @@ function res = localProcessDb(dbPath)
         settle   = cell2mat(samplesTbl(:, 4));
         u_pct    = cell2mat(samplesTbl(:, 5));
         ch_mv    = cell2mat(samplesTbl(:, 7 + chIdx));
+    end
+
+    [~, baseName, ~] = fileparts(dbPath);
+    shortName = regexprep(baseName, '_', ' ');
+
+    % ---- Step Response branch: no Bode fit, read step_summary + step params ----
+    isStepMeta = strcmpi(sweepMode, 'step_response');
+    onlyZeroFreq = ~isempty(freq_hz) && all(freq_hz(isfinite(freq_hz)) == 0);
+    if isStepMeta || onlyZeroFreq
+        res = struct();
+        res.dbPath = dbPath;
+        res.label = sprintf('%s (Ch%d)', shortName, chIdx);
+        res.shortName = shortName;
+        res.chIdx = chIdx;
+        res.sweepMode = 'step_response';
+        res.u0Pct = str2double(getMeta("u0_pct", "NaN"));
+        res.uaPct = str2double(getMeta("ua_pct", "NaN"));
+        res.repeatIdx = str2double(getMeta("repeat_idx", "1"));
+        res.stepLowPct = str2double(getMeta("step_low_pct", "0"));
+        res.stepHighPct = str2double(getMeta("step_high_pct", "80"));
+        res.stepPreSec = str2double(getMeta("step_pre_sec", "1.5"));
+        res.stepHighSec = str2double(getMeta("step_high_sec", "3.0"));
+        res.stepLowSec = str2double(getMeta("step_low_sec", "3.0"));
+        res.stepRepeats = str2double(getMeta("step_repeats", "3"));
+        res.t_s = t_s;
+        res.u_pct = u_pct;
+        res.ch_mv = ch_mv;
+        res.step_idx = step_idx;
+        res.settle = settle;
+
+        stepTbl = {};
+        try
+            stepTbl = fetch(conn, [ ...
+                'SELECT repeat_idx, td_charge_s, tau_charge_s, td_discharge_s, tau_discharge_s, ', ...
+                'y_low_mv, y_high_mv FROM step_summary ORDER BY repeat_idx ASC']);
+        catch
+            stepTbl = {};
+        end
+
+        res.stepTbl = {};
+        if istable(stepTbl)
+            res.stepTbl = table2array(stepTbl);
+        elseif iscell(stepTbl) && ~isempty(stepTbl)
+            res.stepTbl = cell2mat(stepTbl);
+        elseif isnumeric(stepTbl) && ~isempty(stepTbl)
+            res.stepTbl = stepTbl;
+        end
+        return;
     end
 
     if sweepMode == "chirp"
@@ -431,6 +485,348 @@ function localPlotMulti(results)
     linkaxes([axMag, axPh], 'x');
 end
 
+function localPlotMultiBodeGrouped(results)
+%Bode plot grouped by (channel, ua_pct) with mean +/- SD bands across repeats. When two ua_pct
+%groups exist they are overlaid so amplitude effects are directly comparable.
+    if isempty(results), return; end
+
+    ua = cellfun(@(r) r.uaPct, results);
+    uaKey = round(ua, 3);
+    uaKey(~isfinite(uaKey)) = -1;
+    ch = cellfun(@(r) r.chIdx, results);
+    groups = unique([ch(:), uaKey(:)], 'rows');
+
+    figure('Name', 'Experiment 1b - Bode (grouped by channel & amplitude, mean ± SD)', ...
+        'Color', 'w', 'Position', [150, 70, 1050, 720]);
+    axMag = subplot(2, 1, 1); hold on; grid on;
+    axPh = subplot(2, 1, 2); hold on; grid on;
+
+    colors = lines(max(size(groups, 1), 2));
+
+    for g = 1:size(groups, 1)
+        gc = groups(g, 1);
+        gu = groups(g, 2);
+        idx = (ch == gc) & (uaKey == gu);
+        members = results(idx);
+
+        [fGrid, magMean, magSd, phMean, phSd] = localAggregateBode(members);
+        if isempty(fGrid), continue; end
+        c = colors(mod(g-1, size(colors,1))+1, :);
+        legStr = sprintf('Ch%d ua=%.3g%% (n=%d)', gc, gu, numel(members));
+
+        axes(axMag); %#ok<LAXES>
+        localSdBand(fGrid, magMean, magSd, c);
+        semilogx(fGrid, magMean, '-', 'Color', c, 'LineWidth', 1.8, 'DisplayName', legStr);
+
+        axes(axPh); %#ok<LAXES>
+        localSdBand(fGrid, phMean, phSd, c);
+        semilogx(fGrid, phMean, '-', 'Color', c, 'LineWidth', 1.8, 'DisplayName', legStr);
+    end
+
+    axes(axMag); %#ok<LAXES>
+    set(axMag, 'XScale', 'log');
+    yline(-3, '--r', '-3 dB', 'LineWidth', 1.2, 'HandleVisibility', 'off');
+    ylabel('Magnitude [dB]');
+    title('Bode Magnitude — mean ± SD across repeats (grouped by channel & ua)');
+    legend('Location', 'southwest', 'FontSize', 9);
+
+    axes(axPh); %#ok<LAXES>
+    set(axPh, 'XScale', 'log');
+    xlabel('Frequency [Hz]');
+    ylabel('Phase [deg]');
+    title('Bode Phase — mean ± SD across repeats');
+    linkaxes([axMag, axPh], 'x');
+end
+
+function [fGrid, magMean, magSd, phMean, phSd] = localAggregateBode(members)
+%Aggregates magnitude/phase across members that share a common frequency grid (interpolated onto
+%the union grid so slight frequency differences between runs still align).
+    fGrid = [];
+    magMean = []; magSd = []; phMean = []; phSd = [];
+    if isempty(members), return; end
+
+    allF = [];
+    for i = 1:numel(members)
+        allF = [allF; members{i}.fSorted(:)]; %#ok<AGROW>
+    end
+    fGrid = unique(allF);
+    fGrid = fGrid(fGrid > 0);
+    if numel(fGrid) < 2, return; end
+
+    nM = zeros(numel(fGrid), 1);
+    sM = zeros(numel(fGrid), 1);
+    sM2 = zeros(numel(fGrid), 1);
+    sP = zeros(numel(fGrid), 1);
+    sP2 = zeros(numel(fGrid), 1);
+
+    for i = 1:numel(members)
+        fi = members{i}.fSorted(:);
+        mi = members{i}.magDb(:);
+        pi_ = members{i}.phaseUnwrapped(:);
+        if numel(fi) < 2, continue; end
+        % Normalise each run to 0 dB at its lowest frequency so amplitude offsets align.
+        mi = mi - mi(1);
+        mInterp = interp1(fi, mi, fGrid, 'linear', 'extrap');
+        pInterp = interp1(fi, pi_, fGrid, 'linear', 'extrap');
+        ok = isfinite(mInterp) & isfinite(pInterp);
+        nM(ok) = nM(ok) + 1;
+        sM(ok) = sM(ok) + mInterp(ok);
+        sM2(ok) = sM2(ok) + mInterp(ok).^2;
+        sP(ok) = sP(ok) + pInterp(ok);
+        sP2(ok) = sP2(ok) + pInterp(ok).^2;
+    end
+
+    okG = nM > 0;
+    fGrid = fGrid(okG);
+    nG = nM(okG);
+    magMean = sM(okG) ./ nG;
+    phMean = sP(okG) ./ nG;
+    magVar = max(0, sM2(okG) ./ nG - magMean.^2);
+    phVar = max(0, sP2(okG) ./ nG - phMean.^2);
+    % sample SD correction (n-1), zero when single repeat
+    corr = ones(size(nG));
+    corr(nG > 1) = nG(nG > 1) ./ (nG(nG > 1) - 1);
+    magSd = sqrt(magVar .* corr);
+    phSd = sqrt(phVar .* corr);
+end
+
+function localSdBand(f, m, sd, c)
+%Draws a faint mean +/- SD band (only where SD > 0).
+    if isempty(f) || isempty(sd) || all(sd <= 0), return; end
+    lo = m - sd;
+    hi = m + sd;
+    ok = isfinite(lo) & isfinite(hi);
+    if nnz(ok) < 2, return; end
+    fill([f(ok); flipud(f(ok))], [lo(ok); flipud(hi(ok))], c, ...
+        'FaceAlpha', 0.12, 'EdgeColor', 'none', 'HandleVisibility', 'off');
+end
+
+function localPlotStepResults(stepResults)
+%Aggregates step-response files (one per run) and overlays charge/discharge cycles across repeats,
+%marking the 10%-crossing dead time (Td) and time constant (tau) on the mean cycle.
+    n = numel(stepResults);
+    shades = lines(max(n, 5));
+
+    %% Figure: Step response overlay (charge & discharge across repeats)
+    figure('Name', sprintf('Experiment 1b - Step Response (%d runs)', n), 'Color', 'w', 'Position', [120, 100, 1050, 680]);
+
+    % Build per-run charge/discharge cycle traces (relative time from cycle start).
+    chgTraces = {}; disTraces = {};
+    tAbsAll = [];  %#ok<NASGU>
+    yAll = [];
+    for i = 1:n
+        r = stepResults{i};
+        [chgList, disList] = localExtractStepCycles(r);
+        for k = 1:numel(chgList), chgTraces{end+1} = chgList{k}; end %#ok<AGROW>
+        for k = 1:numel(disList), disTraces{end+1} = disList{k}; end %#ok<AGROW>
+        yAll = [yAll; r.ch_mv(:)]; %#ok<AGROW>
+    end
+
+    if isempty(yAll)
+        yAll = [0; 1];
+    end
+    yLo = min(yAll); yHi = max(yAll);
+    if yHi - yLo < 1, yHi = yLo + 1; end
+
+    ax1 = subplot(2, 1, 1);
+    hold on;
+    for k = 1:numel(chgTraces)
+        tc = chgTraces{k}{1}; yc = chgTraces{k}{2};
+        plot(tc, yc, '-', 'Color', shades(mod(k-1, size(shades,1))+1, :), 'LineWidth', 1.2, ...
+            'DisplayName', sprintf('Charge run %d', k));
+    end
+    if isempty(chgTraces)
+        text(0.5, 0.5, 'No charge cycles', 'Units', 'normalized', 'HorizontalAlignment', 'center');
+    end
+    grid on; ylabel('ADC [mV]');
+    title(sprintf('Charge (nạp) response overlay — %d run(s)', numel(chgTraces)));
+
+    ax2 = subplot(2, 1, 2);
+    hold on;
+    for k = 1:numel(disTraces)
+        td = disTraces{k}{1}; yd = disTraces{k}{2};
+        plot(td, yd, '-', 'Color', shades(mod(k-1, size(shades,1))+1, :), 'LineWidth', 1.2, ...
+            'DisplayName', sprintf('Discharge run %d', k));
+    end
+    if isempty(disTraces)
+        text(0.5, 0.5, 'No discharge cycles', 'Units', 'normalized', 'HorizontalAlignment', 'center');
+    end
+    grid on; xlabel('Time from step edge [s]'); ylabel('ADC [mV]');
+    title(sprintf('Discharge (xả) response overlay — %d run(s)', numel(disTraces)));
+    linkaxes([ax1, ax2], 'x');
+
+    %% Mark Td and tau on the mean cycle (charge panel)
+    M = localMeanStepMetrics(stepResults);
+    axes(ax1); hold on; %#ok<LAXES>
+    if isfinite(M.tdCharge) && isfinite(M.tauCharge) && M.tdCharge >= 0
+        t10 = M.tdCharge;
+        t63 = M.tdCharge + M.tauCharge;
+        xline(t10, ':k', sprintf('Td_c=%.3fs', t10), 'LineWidth', 1.2, 'HandleVisibility', 'off');
+        xline(t63, '--k', sprintf('Td_c+tau_c=%.3fs', t63), 'LineWidth', 1.2, 'HandleVisibility', 'off');
+    end
+
+    %% Mark Td and tau on the mean cycle (discharge panel)
+    axes(ax2); hold on; %#ok<LAXES>
+    if isfinite(M.tdDischarge) && isfinite(M.tauDischarge) && M.tdDischarge >= 0
+        xline(M.tdDischarge, ':k', sprintf('Td_d=%.3fs', M.tdDischarge), 'LineWidth', 1.2, 'HandleVisibility', 'off');
+        xline(M.tdDischarge + M.tauDischarge, '--k', sprintf('Td_d+tau_d=%.3fs', M.tdDischarge + M.tauDischarge), ...
+            'LineWidth', 1.2, 'HandleVisibility', 'off');
+    end
+end
+
+function [chgList, disList] = localExtractStepCycles(r)
+%Reconstructs all charge (odd step_idx) and discharge (even step_idx) cycle traces, each re-based
+%to its own step-edge time.
+    chgList = {}; disList = {};
+    stepIdx = r.step_idx(:);
+    settle = r.settle(:);
+    t = r.t_s(:);
+    y = r.ch_mv(:);
+
+    oddSteps = unique(stepIdx(mod(stepIdx, 2) == 1 & stepIdx > 0), 'stable');
+    evenSteps = unique(stepIdx(mod(stepIdx, 2) == 0 & stepIdx > 0), 'stable');
+
+    for k = 1:numel(oddSteps)
+        st = oddSteps(k);
+        mask = (stepIdx == st) & (settle == 0);
+        if nnz(mask) >= 2
+            tk = t(mask); tk = tk - tk(1);
+            chgList{end+1} = {tk, y(mask)}; %#ok<AGROW>
+        end
+    end
+    for k = 1:numel(evenSteps)
+        st = evenSteps(k);
+        mask = (stepIdx == st) & (settle == 0);
+        if nnz(mask) >= 2
+            tk = t(mask); tk = tk - tk(1);
+            disList{end+1} = {tk, y(mask)}; %#ok<AGROW>
+        end
+    end
+end
+
+function M = localMeanStepMetrics(stepResults)
+%Mean Td/tau (charge & discharge) across all runs' step_summary tables.
+    tdC = []; tauC = []; tdD = []; tauD = [];
+    for i = 1:numel(stepResults)
+        R = stepResults{i}.stepTbl;
+        if isempty(R), continue; end
+        % columns: repeat_idx, td_c, tau_c, td_d, tau_d, y_low, y_high
+        tdC = [tdC; localFinite(R(:, 2))]; %#ok<AGROW>
+        tauC = [tauC; localFinite(R(:, 3))]; %#ok<AGROW>
+        tdD = [tdD; localFinite(R(:, 4))]; %#ok<AGROW>
+        tauD = [tauD; localFinite(R(:, 5))]; %#ok<AGROW>
+    end
+    M.tdCharge = localMean(tdC);
+    M.tauCharge = localMean(tauC);
+    M.tdDischarge = localMean(tdD);
+    M.tauDischarge = localMean(tauD);
+    M.tdChargeVal = tdC; M.tauChargeVal = tauC; M.tdDischargeVal = tdD; M.tauDischargeVal = tauD;
+end
+
+function v = localFinite(x)
+    x = double(x(:));
+    v = x(isfinite(x));
+end
+
+function m = localMean(x)
+    x = x(isfinite(x));
+    if isempty(x), m = NaN; else, m = mean(x); end
+end
+
+function [m, s] = localMeanSd(x)
+    x = double(x(:));
+    x = x(isfinite(x));
+    if isempty(x)
+        m = NaN; s = NaN;
+    elseif numel(x) == 1
+        m = x; s = 0;
+    else
+        m = mean(x); s = std(x);
+    end
+end
+
+function localPrintCombinedTableIII(freqResults, stepResults)
+%Prints Table III (Bảng III) aggregated by (channel, amplitude) across repeat runs, merging
+%frequency-sweep fc/tau with step-response Td, tau, charge delay, and discharge delay (mean +/- SD).
+    if ~isempty(freqResults)
+        ua = cellfun(@(r) r.uaPct, freqResults);
+        uaKey = round(ua, 3);
+        uaKey(~isfinite(uaKey)) = -1;
+        ch = cellfun(@(r) r.chIdx, freqResults);
+        groups = unique([ch(:), uaKey(:)], 'rows');
+
+        fprintf('\n=== Bảng III (Table III) — Sine/Chirp Summary (mean ± SD) ===\n');
+        fprintf('Ch | ua(%%) | n |      fc (Hz)       |       tau (s)      |     Td_charge (s)  |   Td_discharge (s)\n');
+        fprintf('%s\n', repmat('-', 1, 102));
+        for g = 1:size(groups, 1)
+            gc = groups(g, 1);
+            gu = groups(g, 2);
+            idx = (ch == gc) & (uaKey == gu);
+            members = freqResults(idx);
+            fcs = cellfun(@(r) r.fcHz, members);
+            taus = 1.0 ./ (2 * pi * fcs);
+            [mFc, sFc] = localMeanSd(fcs);
+            [mTau, sTau] = localMeanSd(taus);
+
+            % Pull matching step response metrics for the same channel if provided
+            tdC = []; tdD = [];
+            for sIdx = 1:numel(stepResults)
+                if stepResults{sIdx}.chIdx == gc
+                    Ms = localMeanStepMetrics(stepResults(sIdx));
+                    tdC = [tdC; Ms.tdChargeVal(:)]; %#ok<AGROW>
+                    tdD = [tdD; Ms.tdDischargeVal(:)]; %#ok<AGROW>
+                end
+            end
+            [mTdC, sTdC] = localMeanSd(tdC);
+            [mTdD, sTdD] = localMeanSd(tdD);
+
+            fprintf('%2d | %5.1f | %1d | %-18s | %-18s | %-18s | %-18s\n', ...
+                gc, gu, numel(members), ...
+                localFmtMS(mFc, sFc), localFmtMS(mTau, sTau), ...
+                localFmtMS(mTdC, sTdC), localFmtMS(mTdD, sTdD));
+        end
+        fprintf('\n');
+    end
+
+    if ~isempty(stepResults)
+        stepCh = cellfun(@(r) r.chIdx, stepResults);
+        uCh = unique(stepCh);
+        fprintf('\n=== Bảng III (Table III) — Step Response Summary by Channel (mean ± SD) ===\n');
+        fprintf('Ch | runs |   fc_eq (Hz)    |   Td_charge (s)    |    tau_c (s)      |  Td_discharge (s)  |    tau_d (s)\n');
+        fprintf('%s\n', repmat('-', 1, 112));
+        for g = 1:numel(uCh)
+            gc = uCh(g);
+            members = stepResults(stepCh == gc);
+            M = localMeanStepMetrics(members);
+            [mTauC, sTauC] = localMeanSd(M.tauChargeVal);
+            [mTdC, sTdC] = localMeanSd(M.tdChargeVal);
+            [mTdD, sTdD] = localMeanSd(M.tdDischargeVal);
+            [mTauD, sTauD] = localMeanSd(M.tauDischargeVal);
+            fcVals = log(2) ./ (2 * pi * M.tauChargeVal(isfinite(M.tauChargeVal) & M.tauChargeVal > 0));
+            [mFc, sFc] = localMeanSd(fcVals);
+
+            fprintf('%2d | %4d | %-15s | %-18s | %-17s | %-18s | %-17s\n', ...
+                gc, numel(members), ...
+                localFmtMS(mFc, sFc), localFmtMS(mTdC, sTdC), localFmtMS(mTauC, sTauC), ...
+                localFmtMS(mTdD, sTdD), localFmtMS(mTauD, sTauD));
+        end
+        fprintf('\n');
+    end
+end
+
+function s = localFmtMS(m, sd)
+%Formats a mean +/- SD cell; NaN -> 'n/a'.
+    if ~isfinite(m)
+        s = 'n/a';
+        return;
+    end
+    if isempty(sd) || ~isfinite(sd) || sd == 0
+        s = sprintf('%.4g', m);
+    else
+        s = sprintf('%.4g ± %.3g', m, sd);
+    end
+end
+
 function val = localGetMeta(keys, vals, keyName, defaultVal)
     hit = find(keys == keyName, 1);
     if isempty(hit)
@@ -439,7 +835,6 @@ function val = localGetMeta(keys, vals, keyName, defaultVal)
         val = vals(hit);
     end
 end
-
 function [fOut, ampOut, phOut] = localDemodChirp(tChirp, uAct, yAct, f0, f1, chirpDur, uaPct, evalFreqs)
     lnr = log(f1 / f0);
     phiFn = @(tv) (2*pi*f0*chirpDur / lnr) * (exp(lnr * tv / chirpDur) - 1.0);

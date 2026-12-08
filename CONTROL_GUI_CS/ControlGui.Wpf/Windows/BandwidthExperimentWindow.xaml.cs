@@ -26,6 +26,8 @@ namespace ControlGui.Wpf.Windows
         private int _activeMeasureCh = 0;
         private bool _uiReady = false;
         private bool _updatingFreqs = false;
+        private bool _dbPathAuto = true;
+        private bool _updatingDbPath = false;
 
         public BandwidthExperimentWindow(Func<MotorWorker?> getMotor, Action<string>? log = null)
         {
@@ -33,13 +35,16 @@ namespace ControlGui.Wpf.Windows
             _getMotor = getMotor;
             _log = log ?? (_ => { });
 
-            TxtDbPath.Text = System.IO.Path.Combine(
-                "recordings",
-                $"bandwidth_{DateTime.Now:yyyyMMdd_HHmmss}.db");
+            TxtRepeatIdx.TextChanged += (_, _) => SyncAutoDbPath();
+            TxtDbPath.TextChanged += (_, _) =>
+            {
+                if (_uiReady && !_updatingDbPath) _dbPathAuto = false;
+            };
 
             RefreshComPorts();
             _uiReady = true;
             SyncUiModeAndPreview();
+            SyncAutoDbPath();
 
             _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
             _uiTimer.Tick += OnUiTick;
@@ -146,11 +151,22 @@ namespace ControlGui.Wpf.Windows
             // If the current DB path already exists from an earlier run, create a fresh timestamped file
             if (File.Exists(System.IO.Path.GetFullPath(cfg.DbPath)))
             {
-                string modeTag = cfg.SweepMode == BandwidthSweepMode.Chirp ? "chirp" : "stepped";
+                int rep = cfg.RepeatIndex;
+                int ch = cfg.ChannelIndex;
+                string baseName;
+                if (cfg.SweepMode == BandwidthSweepMode.StepResponse)
+                    baseName = $"exp1b_step_ch{ch}_rep{rep}_{DateTime.Now:yyyyMMdd_HHmmss}.db";
+                else
+                {
+                    string modeTag = cfg.SweepMode == BandwidthSweepMode.Chirp ? "chirp" : "stepped";
+                    string uaStr = cfg.UaPercent.ToString("G3", CultureInfo.InvariantCulture);
+                    baseName = $"exp1b_{modeTag}_ch{ch}_ua{uaStr}_rep{rep}_{DateTime.Now:yyyyMMdd_HHmmss}.db";
+                }
                 string fresh = System.IO.Path.Combine(
-                    System.IO.Path.GetDirectoryName(cfg.DbPath) ?? "recordings",
-                    $"bandwidth_{modeTag}_{DateTime.Now:yyyyMMdd_HHmmss}.db");
+                    System.IO.Path.GetDirectoryName(cfg.DbPath) ?? "recordings", baseName);
+                _updatingDbPath = true;
                 TxtDbPath.Text = fresh;
+                _updatingDbPath = false;
                 cfg = cfg with { DbPath = fresh };
             }
 
@@ -189,18 +205,30 @@ namespace ControlGui.Wpf.Windows
 
         private void SyncUiModeAndPreview()
         {
-            bool isChirp = GetSelectedTag(CboSweepMode, "stepped") == "chirp";
-            bool isLogFreq = isChirp || GetSelectedTag(CboFreqMode, "log") == "log";
+            string mode = GetSelectedTag(CboSweepMode, "stepped");
+            bool isChirp = mode == "chirp";
+            bool isStep = mode == "step";
+            bool isLogFreq = !isStep && (isChirp || GetSelectedTag(CboFreqMode, "log") == "log");
             bool isTotalTime = isChirp || GetSelectedTag(CboTimingMode, "total") == "total";
 
-            CboFreqMode.IsEnabled = !isChirp;
+            PanelSineExc.IsEnabled = !isStep;
+            CboFreqMode.IsEnabled = !isChirp && !isStep;
             PanelLogFreq.IsEnabled = isLogFreq;
             TxtFreqs.IsReadOnly = isLogFreq;
-            CboTimingMode.IsEnabled = !isChirp;
-            TxtTotalSec.IsEnabled = isTotalTime;
+            CboTimingMode.IsEnabled = !isChirp && !isStep;
+            TxtTotalSec.IsEnabled = isTotalTime && !isStep;
             TxtChirpSettle.IsEnabled = isChirp;
-            TxtCycles.IsEnabled = !isChirp;
-            TxtSettle.IsEnabled = !isChirp;
+            TxtCycles.IsEnabled = !isChirp && !isStep;
+            TxtSettle.IsEnabled = !isChirp && !isStep;
+
+            // Step-response-specific inputs are only relevant in Step mode
+            TxtStepLowLbl.Visibility = isStep ? Visibility.Visible : Visibility.Collapsed;
+            PanelStepLowHigh.Visibility = isStep ? Visibility.Visible : Visibility.Collapsed;
+            TxtStepPreLbl.Visibility = isStep ? Visibility.Visible : Visibility.Collapsed;
+            PanelStepTimes.Visibility = isStep ? Visibility.Visible : Visibility.Collapsed;
+            TxtStepRepeats.IsEnabled = isStep;
+
+            ConfigureBodeGridForMode(isStep);
 
             if (isLogFreq &&
                 double.TryParse(TxtFMin.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double fMin) &&
@@ -218,7 +246,13 @@ namespace ControlGui.Wpf.Windows
             if (TryParseConfig(out var cfg, out string err))
             {
                 double estSec = BandwidthExperimentRunner.EstimateDurationSec(cfg);
-                if (cfg.SweepMode == BandwidthSweepMode.Chirp)
+                if (cfg.SweepMode == BandwidthSweepMode.StepResponse)
+                {
+                    TxtSchedulePreview.Text =
+                        $"Est: {estSec:F1} s step response ({cfg.StepRepeats}× charge/discharge, " +
+                        $"u {cfg.StepLowPercent:G3}→{cfg.StepHighPercent:G3}%, pre {cfg.StepPreSec:F2}s)";
+                }
+                else if (cfg.SweepMode == BandwidthSweepMode.Chirp)
                 {
                     double f0 = cfg.FreqDescending ? cfg.FreqMaxHz : cfg.FreqMinHz;
                     double f1 = cfg.FreqDescending ? cfg.FreqMinHz : cfg.FreqMaxHz;
@@ -240,6 +274,78 @@ namespace ControlGui.Wpf.Windows
                 TxtSchedulePreview.Text = $"Invalid config: {err}";
                 TxtSchedulePreview.Foreground = Brushes.Crimson;
             }
+
+            SyncAutoDbPath();
+        }
+
+        /// <summary>
+        /// Builds a default DB filename from the current mode/channel/repeat when the user has not
+        /// manually overridden the path, e.g. exp1b_step_ch0_rep1_20251208_143000.db.
+        /// </summary>
+        private void SyncAutoDbPath()
+        {
+            if (!_dbPathAuto) return;
+
+            string mode = GetSelectedTag(CboSweepMode, "stepped");
+            int ch = 0;
+            if (CboChannel.SelectedItem is ComboBoxItem chItem && int.TryParse(chItem.Tag?.ToString(), out int cc))
+                ch = cc;
+            int rep = int.TryParse(TxtRepeatIdx.Text, out int r) && r > 0 ? r : 1;
+
+            string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            string baseName;
+            if (mode == "step")
+            {
+                baseName = $"exp1b_step_ch{ch}_rep{rep}_{ts}.db";
+            }
+            else
+            {
+                string ua = double.TryParse(TxtUa.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double uaVal)
+                    ? uaVal.ToString("G3", CultureInfo.InvariantCulture) : "0";
+                baseName = $"exp1b_{mode}_ch{ch}_ua{ua}_rep{rep}_{ts}.db";
+            }
+
+            _updatingDbPath = true;
+            TxtDbPath.Text = System.IO.Path.Combine("recordings", baseName);
+            _updatingDbPath = false;
+        }
+
+        private bool? _gridIsStepMode;
+
+        /// <summary>
+        /// Rebuilds the summary DataGrid columns for the active mode (Bode rows vs Step summary
+        /// rows) and updates the group-box headers so the tables always match what is shown.
+        /// </summary>
+        private void ConfigureBodeGridForMode(bool isStep)
+        {
+            if (_gridIsStepMode == isStep) return;
+            _gridIsStepMode = isStep;
+
+            GridBode.Columns.Clear();
+            if (isStep)
+            {
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "Repeat", Binding = new System.Windows.Data.Binding(nameof(StepSummaryPoint.RepeatIdx)), Width = 60 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "Td_c (s)", Binding = new System.Windows.Data.Binding(nameof(StepSummaryPoint.TdChargeSec)) { StringFormat = "F4" }, Width = 85 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "τ_c (s)", Binding = new System.Windows.Data.Binding(nameof(StepSummaryPoint.TauChargeSec)) { StringFormat = "F4" }, Width = 85 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "Td_d (s)", Binding = new System.Windows.Data.Binding(nameof(StepSummaryPoint.TdDischargeSec)) { StringFormat = "F4" }, Width = 85 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "τ_d (s)", Binding = new System.Windows.Data.Binding(nameof(StepSummaryPoint.TauDischargeSec)) { StringFormat = "F4" }, Width = 85 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "y_low (mV)", Binding = new System.Windows.Data.Binding(nameof(StepSummaryPoint.YLowMv)) { StringFormat = "F1" }, Width = 95 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "y_high (mV)", Binding = new System.Windows.Data.Binding(nameof(StepSummaryPoint.YHighMv)) { StringFormat = "F1" }, Width = 95 });
+                GrpSummary.Header = "Step Summary Table (saved to SQLite step_summary)";
+                GrpBode.Header = "Step Response Cycles (mV, overlay across repeats)";
+            }
+            else
+            {
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "Step", Binding = new System.Windows.Data.Binding(nameof(BodePoint.StepIdx)), Width = 55 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "Freq (Hz)", Binding = new System.Windows.Data.Binding(nameof(BodePoint.FreqHz)) { StringFormat = "F2" }, Width = 90 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "Amp (mV)", Binding = new System.Windows.Data.Binding(nameof(BodePoint.AmpMv)) { StringFormat = "F2" }, Width = 100 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "Mag (dB)", Binding = new System.Windows.Data.Binding(nameof(BodePoint.MagDb)) { StringFormat = "F2" }, Width = 95 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "Phase (deg)", Binding = new System.Windows.Data.Binding(nameof(BodePoint.PhaseDeg)) { StringFormat = "F1" }, Width = 105 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "DC (mV)", Binding = new System.Windows.Data.Binding(nameof(BodePoint.DcOffsetMv)) { StringFormat = "F1" }, Width = 95 });
+                GridBode.Columns.Add(new DataGridTextColumn { Header = "Samples", Binding = new System.Windows.Data.Binding(nameof(BodePoint.NSamples)), Width = 80 });
+                GrpSummary.Header = "Bode Summary Table (saved to SQLite bode_summary)";
+                GrpBode.Header = "Bode Magnitude M(f) (dB) vs Frequency (Hz) — Dashed = -3 dB";
+            }
         }
 
         private bool TryParseConfig(out BandwidthExperimentConfig cfg, out string error)
@@ -248,10 +354,59 @@ namespace ControlGui.Wpf.Windows
             error = "";
 
             int chIdx = Convert.ToInt32(((ComboBoxItem)CboChannel.SelectedItem).Tag);
-            bool isChirp = GetSelectedTag(CboSweepMode, "stepped") == "chirp";
-            bool isLogFreq = isChirp || GetSelectedTag(CboFreqMode, "log") == "log";
+            string mode = GetSelectedTag(CboSweepMode, "stepped");
+            bool isChirp = mode == "chirp";
+            bool isStep = mode == "step";
+            bool isLogFreq = !isStep && (isChirp || GetSelectedTag(CboFreqMode, "log") == "log");
             bool isTotalTime = isChirp || GetSelectedTag(CboTimingMode, "total") == "total";
             bool desc = GetSelectedTag(CboFreqOrder, "asc") == "desc";
+
+            if (!int.TryParse(TxtRepeatIdx.Text, out int repeatIdx) || repeatIdx < 1)
+            {
+                error = "Repeat # must be >= 1.";
+                return false;
+            }
+
+            double stepLow = 0.0, stepHigh = 80.0, stepPre = 1.5, stepHighSec = 3.0, stepLowSec = 3.0;
+            int stepRepeats = 3;
+            if (isStep)
+            {
+                if (!double.TryParse(TxtStepLow.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out stepLow) || stepLow < 0 || stepLow > 100)
+                {
+                    error = "u_low must be 0..100%.";
+                    return false;
+                }
+                if (!double.TryParse(TxtStepHigh.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out stepHigh) || stepHigh < 0 || stepHigh > 100)
+                {
+                    error = "u_high must be 0..100%.";
+                    return false;
+                }
+                if (Math.Abs(stepHigh - stepLow) < 1e-6)
+                {
+                    error = "u_high must differ from u_low.";
+                    return false;
+                }
+                if (!double.TryParse(TxtStepPre.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out stepPre) || stepPre < 0)
+                {
+                    error = "Step Pre must be >= 0 s.";
+                    return false;
+                }
+                if (!double.TryParse(TxtStepHighSec.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out stepHighSec) || stepHighSec < 0.05)
+                {
+                    error = "Step High duration must be >= 0.05 s.";
+                    return false;
+                }
+                if (!double.TryParse(TxtStepLowSec.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out stepLowSec) || stepLowSec < 0.05)
+                {
+                    error = "Step Low duration must be >= 0.05 s.";
+                    return false;
+                }
+                if (!int.TryParse(TxtStepRepeats.Text, out stepRepeats) || stepRepeats < 1)
+                {
+                    error = "Step Repeats must be >= 1.";
+                    return false;
+                }
+            }
 
             if (!double.TryParse(TxtU0.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double u0) || u0 < 0 || u0 > 100)
             {
@@ -267,7 +422,11 @@ namespace ControlGui.Wpf.Windows
             double fMin = 0.1, fMax = 10.0;
             int fPoints = 25;
             double[] freqs;
-            if (isLogFreq)
+            if (isStep)
+            {
+                freqs = BandwidthExperimentRunner.BuildLogSpacedFrequencies(fMin, fMax, fPoints, desc);
+            }
+            else if (isLogFreq)
             {
                 if (!double.TryParse(TxtFMin.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out fMin) || fMin < 0.02)
                 {
@@ -352,7 +511,9 @@ namespace ControlGui.Wpf.Windows
             cfg = new BandwidthExperimentConfig
             {
                 ChannelIndex = chIdx,
-                SweepMode = isChirp ? BandwidthSweepMode.Chirp : BandwidthSweepMode.SteppedSine,
+                SweepMode = isStep
+                    ? BandwidthSweepMode.StepResponse
+                    : (isChirp ? BandwidthSweepMode.Chirp : BandwidthSweepMode.SteppedSine),
                 TimingMode = isTotalTime ? SteppedTimingMode.TotalDurationSec : SteppedTimingMode.FixedCycles,
                 TotalDurationSec = totalSec,
                 FreqMinHz = fMin,
@@ -365,6 +526,13 @@ namespace ControlGui.Wpf.Windows
                 FrequenciesHz = freqs,
                 CyclesPerFreq = cycles,
                 SettleCycles = settle,
+                StepLowPercent = stepLow,
+                StepHighPercent = stepHigh,
+                StepPreSec = stepPre,
+                StepHighSec = stepHighSec,
+                StepLowSec = stepLowSec,
+                StepRepeats = stepRepeats,
+                RepeatIndex = repeatIdx,
                 SampleRateHz = rateHz,
                 SpiBusId = 1,
                 SpiCsIdx = csIdx,
@@ -418,35 +586,79 @@ namespace ControlGui.Wpf.Windows
 
             var st = _runner.GetStatus();
             ProgSweep.Value = st.Progress01;
+            bool isStep = CboSweepMode.SelectedItem is ComboBoxItem scItem && (scItem.Tag?.ToString() == "step");
+            string freqPart = isStep ? "step" : $"{st.CurrentFreqHz:F2} Hz";
             TxtStatus.Text =
-                $"State: {st.State} | Step: {st.CurrentStep}/{st.TotalSteps} ({st.CurrentFreqHz:F2} Hz)\n" +
+                $"State: {st.State} | Step: {st.CurrentStep}/{st.TotalSteps} ({freqPart})\n" +
                 $"Samples: {st.SampleCount} | ReadErr: {st.ReadErrors} | Rate: {st.ActualRateHz:F1} Hz" +
                 (string.IsNullOrEmpty(st.Error) ? "" : $"\nError: {st.Error}");
 
-            TxtBandwidth.Text = st.BandwidthFcHz.HasValue
-                ? $"Bandwidth (-3 dB): {st.BandwidthFcHz.Value:F2} Hz"
-                : "Bandwidth (-3 dB): --- Hz";
+            if (isStep)
+            {
+                var steps = _runner.GetStepPoints();
+                TxtBandwidth.Text = BuildStepSummaryText(steps);
+                GridBode.ItemsSource = steps;
+                DrawTimePlot(_runner.GetLiveSamples(500));
+                DrawStepResponsePlot(_runner.GetLiveSamples(500));
+            }
+            else
+            {
+                TxtBandwidth.Text = st.BandwidthFcHz.HasValue
+                    ? $"Bandwidth (-3 dB): {st.BandwidthFcHz.Value:F2} Hz"
+                    : "Bandwidth (-3 dB): --- Hz";
+
+                var samples = _runner.GetLiveSamples(500);
+                DrawTimePlot(samples);
+
+                var bode = _runner.GetBodePoints();
+                GridBode.ItemsSource = bode;
+                DrawBodePlot(bode, st.BandwidthFcHz);
+            }
 
             if (!st.Running)
             {
                 BtnStart.IsEnabled = true;
                 BtnStop.IsEnabled = false;
             }
+        }
 
-            var samples = _runner.GetLiveSamples(500);
-            DrawTimePlot(samples);
+        private static string BuildStepSummaryText(List<StepSummaryPoint> steps)
+        {
+            var valid = steps.Where(p => !double.IsNaN(p.TauChargeSec) || !double.IsNaN(p.TdChargeSec)).ToList();
+            if (valid.Count == 0) return "Step mean: --- (no cycles yet)";
 
-            var bode = _runner.GetBodePoints();
-            GridBode.ItemsSource = bode;
-            DrawBodePlot(bode, st.BandwidthFcHz);
+            static (double, double) MeanSd(IEnumerable<double> vals)
+            {
+                var arr = vals.Where(v => !double.IsNaN(v)).ToArray();
+                if (arr.Length == 0) return (double.NaN, double.NaN);
+                double m = arr.Average();
+                double sd = arr.Length > 1 ? Math.Sqrt(arr.Sum(v => (v - m) * (v - m)) / (arr.Length - 1)) : 0.0;
+                return (m, sd);
+            }
+
+            var (tdc, _) = MeanSd(valid.Select(p => p.TdChargeSec));
+            var (tauc, _) = MeanSd(valid.Select(p => p.TauChargeSec));
+            var (tdd, _) = MeanSd(valid.Select(p => p.TdDischargeSec));
+            var (taud, _) = MeanSd(valid.Select(p => p.TauDischargeSec));
+
+            static string F(double v) => double.IsNaN(v) ? "---" : $"{v:F3}";
+            return $"Step mean: Td_c {F(tdc)} s / τ_c {F(tauc)} s | Td_d {F(tdd)} s / τ_d {F(taud)} s";
         }
 
         private void OnCanvasSizeChanged(object sender, SizeChangedEventArgs e)
         {
             if (_runner == null) return;
             DrawTimePlot(_runner.GetLiveSamples(500));
-            var st = _runner.GetStatus();
-            DrawBodePlot(_runner.GetBodePoints(), st.BandwidthFcHz);
+            bool isStep = CboSweepMode.SelectedItem is ComboBoxItem scItem && (scItem.Tag?.ToString() == "step");
+            if (isStep)
+            {
+                DrawStepResponsePlot(_runner.GetLiveSamples(500));
+            }
+            else
+            {
+                var st = _runner.GetStatus();
+                DrawBodePlot(_runner.GetBodePoints(), st.BandwidthFcHz);
+            }
         }
 
         private void DrawTimePlot(List<BandwidthSample> samples)
@@ -498,6 +710,104 @@ namespace ControlGui.Wpf.Windows
             AddLabel(CanvasTime, "0%", 4, padT + ph - 10, Brushes.RoyalBlue);
             AddLabel(CanvasTime, "3300 mV", padL + pw + 4, padT - 4, Brushes.Crimson);
             AddLabel(CanvasTime, "0 mV", padL + pw + 4, padT + ph - 10, Brushes.Crimson);
+        }
+
+        /// <summary>
+        /// Renders overlaid step-response cycles (charge + discharge per repeat) on the shared Bode
+        /// canvas, normalised between the measured low/high levels so each cycle is comparable.
+        /// </summary>
+        private void DrawStepResponsePlot(List<BandwidthSample> samples)
+        {
+            CanvasBode.Children.Clear();
+            double w = CanvasBode.ActualWidth;
+            double h = CanvasBode.ActualHeight;
+            if (w < 40 || h < 40) return;
+
+            const double padL = 44, padR = 20, padT = 12, padB = 24;
+            double pw = w - padL - padR;
+            double ph = h - padT - padB;
+            if (pw <= 10 || ph <= 10) return;
+
+            var active = samples.Where(s => !s.IsSettling && s.StepIdx > 0).ToList();
+            if (active.Count < 4)
+            {
+                AddLabel(CanvasBode, "Step Response — waiting for cycles...", padL, padT + ph * 0.5, Brushes.Gray);
+                return;
+            }
+
+            double mvMin = active.Min(s => s.Mv[_activeMeasureCh]);
+            double mvMax = active.Max(s => s.Mv[_activeMeasureCh]);
+            if (mvMax - mvMin < 1.0) mvMax = mvMin + 1.0;
+
+            // Group consecutive samples by cycle pair: charge (odd step) + discharge (even step).
+            var cycleStarts = new List<int>();
+            for (int i = 0; i < active.Count; i++)
+            {
+                if (i == 0 || active[i].StepIdx % 2 == 1 && active[i].StepIdx != active[i - 1].StepIdx)
+                    cycleStarts.Add(i);
+            }
+
+            double tMaxCycle = 0.0;
+            var cycleSegments = new List<List<(double t, double mv)>>();
+            for (int c = 0; c < cycleStarts.Count; c++)
+            {
+                int start = cycleStarts[c];
+                int end = c + 1 < cycleStarts.Count ? cycleStarts[c + 1] : active.Count;
+                if (end - start < 3) continue;
+                double t0 = active[start].TimeSec;
+                var seg = new List<(double, double)>(end - start);
+                for (int i = start; i < end; i++)
+                {
+                    double tr = active[i].TimeSec - t0;
+                    seg.Add((tr, active[i].Mv[_activeMeasureCh]));
+                    if (tr > tMaxCycle) tMaxCycle = tr;
+                }
+                cycleSegments.Add(seg);
+            }
+
+            if (cycleSegments.Count == 0 || tMaxCycle <= 0) return;
+
+            // Grid
+            for (int i = 0; i <= 4; i++)
+            {
+                double y = padT + ph * i / 4.0;
+                CanvasBode.Children.Add(new Line
+                {
+                    X1 = padL, Y1 = y, X2 = padL + pw, Y2 = y,
+                    Stroke = new SolidColorBrush(Color.FromRgb(235, 235, 235)),
+                    StrokeThickness = 1
+                });
+                AddLabel(CanvasBode, $"{mvMax - (mvMax - mvMin) * i / 4.0:F0}", 2, y - 6, Brushes.Gray);
+            }
+
+            var shades = new[]
+            {
+                Color.FromRgb(0x30, 0x30, 0x30),
+                Color.FromRgb(0x60, 0x60, 0x60),
+                Color.FromRgb(0x90, 0x90, 0x90),
+                Color.FromRgb(0x45, 0x45, 0x45),
+                Color.FromRgb(0x78, 0x78, 0x78)
+            };
+
+            for (int c = 0; c < cycleSegments.Count; c++)
+            {
+                var seg = cycleSegments[c];
+                var line = new Polyline
+                {
+                    Stroke = new SolidColorBrush(shades[c % shades.Length]),
+                    StrokeThickness = 1.4
+                };
+                foreach (var (tr, mv) in seg)
+                {
+                    double x = padL + Math.Clamp(tr / tMaxCycle, 0, 1) * pw;
+                    double y = padT + (1.0 - (mv - mvMin) / (mvMax - mvMin)) * ph;
+                    line.Points.Add(new Point(x, y));
+                }
+                CanvasBode.Children.Add(line);
+            }
+
+            AddLabel(CanvasBode, $"mV [{mvMin:F0}..{mvMax:F0}]", padL + pw - 110, padT + ph + 2, Brushes.DimGray);
+            AddLabel(CanvasBode, "t (cycle) →", padL, padT + ph + 2, Brushes.DimGray);
         }
 
         private void DrawBodePlot(List<BodePoint> points, double? fcHz)

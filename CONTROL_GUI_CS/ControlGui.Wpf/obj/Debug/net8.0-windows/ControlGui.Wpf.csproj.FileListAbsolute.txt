@@ -206,3 +206,5 @@ D:\Project_VSCode\Haptic_system_Core\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net
 D:\Project_VSCode\Haptic_system_Core\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Windows\ValveManualWindow.g.cs
 D:\Project_VSCode\Haptic_system_Core\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Windows\SupRingControlWindow.baml
 D:\Project_VSCode\Haptic_system_Core\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Windows\ValveManualWindow.baml
+C:\Users\nguye\OneDrive\Desktop\Control\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Windows\StaticCalibrationWindow.baml
+C:\Users\nguye\OneDrive\Desktop\Control\CONTROL_GUI_CS\ControlGui.Wpf\obj\Debug\net8.0-windows\Windows\StaticCalibrationWindow.g.cs

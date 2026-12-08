@@ -668,6 +668,193 @@ namespace ControlGui.Tests
         }
 
         [TestMethod]
+        public void TestStepCycleMetricsFirstOrderRecovery()
+        {
+            // Synthetic first-order charge/discharge response with known dead-time and time constant.
+            double fs = 200.0;
+            double dt = 1.0 / fs;
+            double tdCharge = 0.12;
+            double tauCharge = 0.35;
+            double tdDischarge = 0.20;
+            double tauDischarge = 0.45;
+            double yLow = 120.0;
+            double yHigh = 820.0;
+
+            double upDur = 3.0;
+            double downDur = 3.0;
+            double preDur = 0.8;
+            int n = (int)((preDur + upDur + downDur) * fs) + 4;
+
+            var t = new double[n];
+            var y = new double[n];
+
+            // Timeline (relative to charge start at t=0): pre-settle [-preDur, 0), charge [0, upDur),
+            // discharge [upDur, upDur+downDur). Data carries a pre-step baseline so y_low can be
+            // estimated before the step edge.
+            double tDownStart = upDur;
+            double tEnd = upDur + downDur;
+
+            for (int i = 0; i < n; i++)
+            {
+                double ti = -preDur + i * dt;
+                t[i] = ti;
+                double yi;
+                if (ti < 0)
+                {
+                    yi = yLow;
+                }
+                else if (ti < tDownStart)
+                {
+                    double te = ti - tdCharge;
+                    yi = te <= 0 ? yLow : yLow + (yHigh - yLow) * (1.0 - Math.Exp(-te / tauCharge));
+                }
+                else
+                {
+                    double te = ti - tDownStart - tdDischarge;
+                    yi = te <= 0 ? yHigh : yHigh - (yHigh - yLow) * (1.0 - Math.Exp(-te / tauDischarge));
+                }
+                y[i] = yi;
+            }
+
+            BandwidthExperimentRunner.ComputeStepCycleMetrics(t, y, 0.0, tDownStart, tEnd, out StepSummaryPoint? pt, repeatIdx: 7);
+
+            Assert.IsNotNull(pt);
+            Assert.AreEqual(7, pt!.RepeatIdx);
+
+            // For a first-order rise with transport delay Td, the 10% crossing sits at Td + τ·(-ln 0.9)
+            // and the 10%→63.2% span equals τ·(-ln 0.368 + ln 0.9) = 0.89464·τ.
+            double k10 = -Math.Log(0.9);
+            double k63 = -Math.Log(1.0 - 0.632);
+            double expTdCharge = tdCharge + k10 * tauCharge;
+            double expTauCharge = (k63 - k10) * tauCharge;
+            double expTdDischarge = tdDischarge + k10 * tauDischarge;
+            double expTauDischarge = (k63 - k10) * tauDischarge;
+
+            Assert.AreEqual(expTdCharge, pt.TdChargeSec, 0.01, $"charge 10% dead-time got {pt.TdChargeSec:F4}");
+            Assert.AreEqual(expTauCharge, pt.TauChargeSec, 0.01, $"charge tau got {pt.TauChargeSec:F4}");
+            Assert.AreEqual(expTdDischarge, pt.TdDischargeSec, 0.01, $"discharge 10% dead-time got {pt.TdDischargeSec:F4}");
+            Assert.AreEqual(expTauDischarge, pt.TauDischargeSec, 0.015, $"discharge tau got {pt.TauDischargeSec:F4}");
+            Assert.AreEqual(yLow, pt.YLowMv, 5.0);
+            Assert.AreEqual(yHigh, pt.YHighMv, 5.0);
+        }
+
+        [TestMethod]
+        public void TestBandwidthExperimentMockStepResponse()
+        {
+            string testDir = Path.Combine(Path.GetTempPath(), "ControlGuiTests_BwStep_" + Guid.NewGuid());
+            Directory.CreateDirectory(testDir);
+            string dbPath = Path.Combine(testDir, "step.db");
+
+            try
+            {
+                using var worker = new MotorWorker("MOCK_PORT", mock: true, pollHz: 30.0);
+                worker.Start();
+                Thread.Sleep(120);
+                Assert.IsTrue(worker.Snapshot().Connected);
+
+                var cfg = new BandwidthExperimentConfig
+                {
+                    ChannelIndex = 0,
+                    SweepMode = BandwidthSweepMode.StepResponse,
+                    StepLowPercent = 0.0,
+                    StepHighPercent = 80.0,
+                    StepPreSec = 0.3,
+                    StepHighSec = 1.0,
+                    StepLowSec = 1.0,
+                    StepRepeats = 2,
+                    RepeatIndex = 3,
+                    SampleRateHz = 50.0,
+                    DbPath = dbPath
+                };
+
+                using (var runner = new BandwidthExperimentRunner(worker, cfg))
+                {
+                    runner.Start();
+                    var deadline = DateTime.UtcNow.AddSeconds(20);
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        var st = runner.GetStatus();
+                        if (!st.Running && st.State is "completed" or "error") break;
+                        Thread.Sleep(50);
+                    }
+                    var final = runner.GetStatus();
+                    Assert.AreEqual("completed", final.State, final.Error);
+                    Assert.IsTrue(final.SampleCount > 20, $"expected samples, got {final.SampleCount}");
+
+                    var steps = runner.GetStepPoints();
+                    Assert.AreEqual(2, steps.Count, "Two cycles should produce two step summary points");
+                    CollectionAssert.AreEquivalent(new[] { 1, 2 }, steps.Select(p => p.RepeatIdx).ToArray(),
+                        "Cycle summary rows must carry unique per-cycle repeat indices");
+                }
+
+                // Valves are returned to 0% when the run finishes (safe vent).
+                Assert.IsTrue(File.Exists(dbPath));
+
+                using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}");
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+
+                cmd.CommandText = "SELECT COUNT(*) FROM samples";
+                long sampleRows = Convert.ToInt64(cmd.ExecuteScalar());
+                Assert.IsTrue(sampleRows > 20, $"expected sample rows, got {sampleRows}");
+
+                // All step-response samples have freq_hz = 0 and a valid step_idx sequence.
+                cmd.CommandText = "SELECT COUNT(*) FROM samples WHERE freq_hz <> 0";
+                Assert.AreEqual(0L, Convert.ToInt64(cmd.ExecuteScalar()), "step response samples must have freq_hz = 0");
+
+                cmd.CommandText = "PRAGMA table_info(step_summary)";
+                var stepCols = new HashSet<string>();
+                using (var r = cmd.ExecuteReader())
+                    while (r.Read()) stepCols.Add(r.GetString(1));
+                foreach (var col in new[]
+                {
+                    "repeat_idx","td_charge_s","tau_charge_s","td_discharge_s","tau_discharge_s","y_low_mv","y_high_mv"
+                })
+                    Assert.IsTrue(stepCols.Contains(col), $"step_summary missing column {col}");
+
+                cmd.CommandText = "SELECT COUNT(*) FROM step_summary";
+                Assert.AreEqual(2L, Convert.ToInt64(cmd.ExecuteScalar()));
+                cmd.CommandText = "SELECT td_charge_s, tau_charge_s, td_discharge_s, tau_discharge_s, y_low_mv, y_high_mv FROM step_summary ORDER BY repeat_idx ASC";
+                using (var r = cmd.ExecuteReader())
+                {
+                    int rowCount = 0;
+                    while (r.Read())
+                    {
+                        rowCount++;
+                        Assert.IsFalse(r.IsDBNull(0), "td_charge_s must not be NULL");
+                        Assert.IsFalse(r.IsDBNull(1), "tau_charge_s must not be NULL");
+                        Assert.IsFalse(r.IsDBNull(2), "td_discharge_s must not be NULL");
+                        Assert.IsFalse(r.IsDBNull(3), "tau_discharge_s must not be NULL");
+                        Assert.IsTrue(r.GetDouble(0) >= 0.0, "td_charge_s must be >= 0");
+                        Assert.IsTrue(r.GetDouble(1) > 0.0, "tau_charge_s must be > 0");
+                        Assert.IsTrue(r.GetDouble(2) >= 0.0, "td_discharge_s must be >= 0");
+                        Assert.IsTrue(r.GetDouble(3) > 0.0, "tau_discharge_s must be > 0");
+                        Assert.IsTrue(r.GetDouble(5) > r.GetDouble(4), "y_high_mv must exceed y_low_mv");
+                    }
+                    Assert.AreEqual(2, rowCount);
+                }
+
+                // experiment_meta must record sweep_mode + repeat_idx + step parameters.
+                cmd.CommandText = "SELECT value FROM experiment_meta WHERE key = 'sweep_mode'";
+                Assert.AreEqual("step_response", Convert.ToString(cmd.ExecuteScalar()));
+                cmd.CommandText = "SELECT value FROM experiment_meta WHERE key = 'repeat_idx'";
+                Assert.AreEqual("3", Convert.ToString(cmd.ExecuteScalar()));
+                foreach (var k in new[] { "step_low_pct", "step_high_pct", "step_pre_sec", "step_high_sec", "step_low_sec", "step_repeats" })
+                {
+                    cmd.CommandText = $"SELECT COUNT(*) FROM experiment_meta WHERE key = '{k}' AND value IS NOT NULL";
+                    Assert.AreEqual(1L, Convert.ToInt64(cmd.ExecuteScalar()), $"experiment_meta missing {k}");
+                }
+            }
+            finally
+            {
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                try { Directory.Delete(testDir, true); } catch { }
+            }
+        }
+
+        [TestMethod]
         public void TestGripperTransitionMockRun()
         {
             string testDir = Path.Combine(Path.GetTempPath(), "ControlGuiTests_GripExp_" + Guid.NewGuid());
@@ -706,6 +893,8 @@ namespace ControlGui.Tests
                     HoldCloseSec = 0.3,
                     ReleaseAtEnd = true,
                     SampleRateHz = 40.0,
+                    ChamberTag = "B_Mid",
+                    RepeatIndex = 3,
                     DbPath = dbPath
                 };
 
@@ -742,6 +931,47 @@ namespace ControlGui.Tests
 
                 cmd.CommandText = "SELECT COUNT(*) FROM transition_summary";
                 Assert.IsTrue(Convert.ToInt64(cmd.ExecuteScalar()) > 0);
+
+                // New command / CNC / meta columns must be present.
+                cmd.CommandText = "PRAGMA table_info(samples)";
+                var cols = new HashSet<string>();
+                using (var r = cmd.ExecuteReader())
+                    while (r.Read()) cols.Add(r.GetString(1));
+                foreach (var c in new[]
+                {
+                    "cmd_byte_a","cmd_byte_b","cmd_byte_c","cmd_byte_d","cmd_byte_e",
+                    "cmd_force_a","cmd_force_b","cmd_force_c","cmd_force_d","cmd_force_e",
+                    "cmd_pct_a","cmd_pct_b","cmd_pct_c","cmd_pct_d","cmd_pct_e",
+                    "step_x_mm","step_y_mm","step_z_mm"
+                })
+                    Assert.IsTrue(cols.Contains(c), $"samples missing column {c}");
+
+                // cmd_byte_a..e must be logged (non-null integer) once contact builds; force/pct derived.
+                cmd.CommandText = "SELECT cmd_byte_a, cmd_byte_b, cmd_byte_c, cmd_byte_d, cmd_byte_e, cmd_force_b, cmd_pct_b FROM samples ORDER BY id DESC LIMIT 1";
+                using (var r = cmd.ExecuteReader())
+                {
+                    Assert.IsTrue(r.Read());
+                    for (int c = 0; c < 5; c++)
+                        Assert.IsFalse(r.IsDBNull(c), $"cmd_byte_{c} should be logged");
+                    Assert.IsFalse(r.IsDBNull(5), "cmd_force_b should be logged");
+                    Assert.IsFalse(r.IsDBNull(6), "cmd_pct_b should be logged");
+                    Assert.IsTrue(r.GetDouble(6) >= 0 && r.GetDouble(6) <= 100, "cmd_pct must be 0..100");
+                }
+
+                // MotionMode == None still records the static CNC position (not NaN).
+                cmd.CommandText = "SELECT COUNT(*) FROM samples WHERE step_x_mm IS NOT NULL AND step_z_mm IS NOT NULL";
+                Assert.AreEqual(rows, Convert.ToInt64(cmd.ExecuteScalar()), "step_x/z_mm must be recorded even when MotionMode == None");
+
+                // Meta: chamber_tag and repeat_idx.
+                cmd.CommandText = "SELECT value FROM experiment_meta WHERE key = 'chamber_tag'";
+                Assert.AreEqual("B_Mid", Convert.ToString(cmd.ExecuteScalar()));
+                cmd.CommandText = "SELECT value FROM experiment_meta WHERE key = 'repeat_idx'";
+                Assert.AreEqual("3", Convert.ToString(cmd.ExecuteScalar()));
+                foreach (var k in new[] { "esp32_v_min", "esp32_v_max", "esp32_f_thresh", "esp32_f_rated" })
+                {
+                    cmd.CommandText = $"SELECT COUNT(*) FROM experiment_meta WHERE key = '{k}' AND value IS NOT NULL";
+                    Assert.AreEqual(1L, Convert.ToInt64(cmd.ExecuteScalar()), $"experiment_meta missing {k}");
+                }
             }
             finally
             {
@@ -755,7 +985,7 @@ namespace ControlGui.Tests
         [TestMethod]
         public void TestGripperMotionZAndXMockRun()
         {
-            foreach (var mode in new[] { GripperMotionMode.ZMinusReturn, GripperMotionMode.XPlusReturn })
+            foreach (var mode in new[] { GripperMotionMode.ZMinusReturn, GripperMotionMode.XPlusReturn, GripperMotionMode.XMinusReturn, GripperMotionMode.YMinusReturn })
             {
                 string testDir = Path.Combine(Path.GetTempPath(), "ControlGuiTests_GripMotion_" + Guid.NewGuid());
                 Directory.CreateDirectory(testDir);
@@ -823,19 +1053,32 @@ namespace ControlGui.Tests
                     Assert.IsTrue(phases.Contains("Returning"));
                     Assert.IsTrue(phases.Contains("Releasing"));
 
-                    if (mode == GripperMotionMode.ZMinusReturn)
+                    switch (mode)
                     {
-                        cmd.CommandText = "SELECT MIN(step_z_mm) FROM samples WHERE phase IN ('MovingOut', 'HoldAtTarget')";
-                        Assert.AreEqual(-8.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
-                        cmd.CommandText = "SELECT step_z_mm FROM samples WHERE phase = 'Releasing' ORDER BY id DESC LIMIT 1";
-                        Assert.AreEqual(0.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
-                    }
-                    else
-                    {
-                        cmd.CommandText = "SELECT MAX(step_x_mm) FROM samples WHERE phase IN ('MovingOut', 'HoldAtTarget')";
-                        Assert.AreEqual(8.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
-                        cmd.CommandText = "SELECT step_x_mm FROM samples WHERE phase = 'Releasing' ORDER BY id DESC LIMIT 1";
-                        Assert.AreEqual(0.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
+                        case GripperMotionMode.ZMinusReturn:
+                            cmd.CommandText = "SELECT MIN(step_z_mm) FROM samples WHERE phase IN ('MovingOut', 'HoldAtTarget')";
+                            Assert.AreEqual(-8.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
+                            cmd.CommandText = "SELECT step_z_mm FROM samples WHERE phase = 'Releasing' ORDER BY id DESC LIMIT 1";
+                            Assert.AreEqual(0.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
+                            break;
+                        case GripperMotionMode.XPlusReturn:
+                            cmd.CommandText = "SELECT MAX(step_x_mm) FROM samples WHERE phase IN ('MovingOut', 'HoldAtTarget')";
+                            Assert.AreEqual(8.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
+                            cmd.CommandText = "SELECT step_x_mm FROM samples WHERE phase = 'Releasing' ORDER BY id DESC LIMIT 1";
+                            Assert.AreEqual(0.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
+                            break;
+                        case GripperMotionMode.XMinusReturn:
+                            cmd.CommandText = "SELECT MIN(step_x_mm) FROM samples WHERE phase IN ('MovingOut', 'HoldAtTarget')";
+                            Assert.AreEqual(-8.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
+                            cmd.CommandText = "SELECT step_x_mm FROM samples WHERE phase = 'Releasing' ORDER BY id DESC LIMIT 1";
+                            Assert.AreEqual(0.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
+                            break;
+                        case GripperMotionMode.YMinusReturn:
+                            cmd.CommandText = "SELECT MIN(step_y_mm) FROM samples WHERE phase IN ('MovingOut', 'HoldAtTarget')";
+                            Assert.AreEqual(-8.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
+                            cmd.CommandText = "SELECT step_y_mm FROM samples WHERE phase = 'Releasing' ORDER BY id DESC LIMIT 1";
+                            Assert.AreEqual(0.0, Convert.ToDouble(cmd.ExecuteScalar()), 0.2);
+                            break;
                     }
                 }
                 finally
@@ -1027,6 +1270,165 @@ namespace ControlGui.Tests
             finally
             {
                 worker.Shutdown();
+            }
+        }
+
+        [TestMethod]
+        public void TestStaticCalibrationBuildSchedule()
+        {
+            // Ascending + descending staircase, 0..100 in 5% steps, 1 repeat
+            var cfg = new StaticCalibrationConfig
+            {
+                ChannelIndex = 0,
+                UMinPercent = 0.0,
+                UMaxPercent = 20.0,
+                StepPercent = 5.0,
+                IncludeDownBranch = true,
+                Repeats = 1
+            };
+            var sched = StaticCalibrationRunner.BuildSchedule(cfg);
+
+            // Up: 0,5,10,15,20 (5 points) + Down: 20,15,10,5,0 (5 points) = 10
+            Assert.AreEqual(10, sched.Count);
+
+            var up = sched.Where(s => s.Direction == "up").ToList();
+            var down = sched.Where(s => s.Direction == "down").ToList();
+            Assert.AreEqual(5, up.Count);
+            Assert.AreEqual(5, down.Count);
+
+            CollectionAssert.AreEqual(new[] { 0.0, 5.0, 10.0, 15.0, 20.0 }, up.Select(s => s.UPct).ToArray());
+            CollectionAssert.AreEqual(new[] { 20.0, 15.0, 10.0, 5.0, 0.0 }, down.Select(s => s.UPct).ToArray());
+            Assert.IsTrue(up.All(s => s.DirSign == +1));
+            Assert.IsTrue(down.All(s => s.DirSign == -1));
+            for (int i = 0; i < sched.Count; i++)
+                Assert.AreEqual(i, sched[i].StepIdx, "Step indices must be contiguous");
+
+            // Up branch only
+            var upOnly = StaticCalibrationRunner.BuildSchedule(cfg with { IncludeDownBranch = false });
+            Assert.AreEqual(5, upOnly.Count);
+            Assert.IsTrue(upOnly.All(s => s.Direction == "up"));
+
+            // Repeats duplicated correctly, with ascending repeat_idx
+            var twoReps = StaticCalibrationRunner.BuildSchedule(cfg with { Repeats = 2 });
+            Assert.AreEqual(20, twoReps.Count);
+            Assert.AreEqual(10, twoReps.Count(s => s.RepeatIdx == 0));
+            Assert.AreEqual(10, twoReps.Count(s => s.RepeatIdx == 1));
+        }
+
+        [TestMethod]
+        public void TestStaticCalibrationMockRunSqlite()
+        {
+            string testDir = Path.Combine(Path.GetTempPath(), "ControlGuiTests_StaticCal_" + Guid.NewGuid());
+            Directory.CreateDirectory(testDir);
+            string dbPath = Path.Combine(testDir, "static_cal.db");
+
+            try
+            {
+                using var worker = new MotorWorker("MOCK_PORT", mock: true, pollHz: 30.0);
+                worker.Start();
+                Thread.Sleep(150);
+                Assert.IsTrue(worker.Snapshot().Connected);
+
+                var cfg = new StaticCalibrationConfig
+                {
+                    ChannelIndex = 1,
+                    UMinPercent = 0.0,
+                    UMaxPercent = 20.0,
+                    StepPercent = 10.0, // 0,10,20
+                    IncludeDownBranch = true,
+                    Repeats = 1,
+                    SettleSec = 0.05,
+                    HoldSec = 0.10,
+                    SampleRateHz = 100.0,
+                    DbPath = dbPath
+                };
+
+                using (var runner = new StaticCalibrationRunner(worker, cfg))
+                {
+                    runner.Start();
+                    var deadline = DateTime.UtcNow.AddSeconds(15);
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        var st = runner.GetStatus();
+                        if (!st.Running && (st.State == "completed" || st.State == "error")) break;
+                        Thread.Sleep(50);
+                    }
+                    var final = runner.GetStatus();
+                    Assert.AreEqual("completed", final.State, final.Error);
+                    Assert.IsTrue(final.SampleCount > 10, $"expected samples, got {final.SampleCount}");
+
+                    var summary = runner.GetSummary();
+                    Assert.AreEqual(6, summary.Count, "3 up + 3 down steps should each yield a summary row");
+                }
+
+                Assert.IsTrue(File.Exists(dbPath));
+
+                using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}");
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+
+                // samples table columns and row count
+                cmd.CommandText = "SELECT COUNT(*) FROM samples";
+                long sampleRows = Convert.ToInt64(cmd.ExecuteScalar());
+                Assert.IsTrue(sampleRows > 10, $"expected sample rows, got {sampleRows}");
+
+                cmd.CommandText = "PRAGMA table_info(samples)";
+                var sampleCols = new HashSet<string>();
+                using (var r = cmd.ExecuteReader())
+                    while (r.Read()) sampleCols.Add(r.GetString(1));
+                foreach (var col in new[]
+                {
+                    "t_s","step_idx","repeat_idx","direction","dir_sign","is_settling","u_pct","u_byte",
+                    "ch0_raw","ch1_raw","ch2_raw","ch3_raw","ch4_raw",
+                    "ch0_mv","ch1_mv","ch2_mv","ch3_mv","ch4_mv"
+                })
+                    Assert.IsTrue(sampleCols.Contains(col), $"samples missing column {col}");
+
+                // calibration_summary columns and values
+                cmd.CommandText = "PRAGMA table_info(calibration_summary)";
+                var sumCols = new HashSet<string>();
+                using (var r = cmd.ExecuteReader())
+                    while (r.Read()) sumCols.Add(r.GetString(1));
+                foreach (var col in new[]
+                {
+                    "step_idx","repeat_idx","direction","dir_sign","u_pct","u_byte","n_samples","mean_mv","std_mv"
+                })
+                    Assert.IsTrue(sumCols.Contains(col), $"calibration_summary missing column {col}");
+
+                cmd.CommandText = "SELECT COUNT(*) FROM calibration_summary";
+                Assert.AreEqual(6L, Convert.ToInt64(cmd.ExecuteScalar()));
+                cmd.CommandText = "SELECT COUNT(*) FROM calibration_summary WHERE direction = 'up'";
+                Assert.AreEqual(3L, Convert.ToInt64(cmd.ExecuteScalar()));
+                cmd.CommandText = "SELECT COUNT(*) FROM calibration_summary WHERE direction = 'down'";
+                Assert.AreEqual(3L, Convert.ToInt64(cmd.ExecuteScalar()));
+
+                cmd.CommandText = "SELECT mean_mv, std_mv, n_samples FROM calibration_summary ORDER BY step_idx ASC LIMIT 1";
+                using (var r = cmd.ExecuteReader())
+                {
+                    Assert.IsTrue(r.Read());
+                    Assert.IsTrue(r.GetDouble(0) >= 0);
+                    Assert.IsTrue(r.GetDouble(1) >= 0);
+                    Assert.IsTrue(r.GetInt32(2) > 0);
+                }
+
+                // experiment_meta values
+                cmd.CommandText = "SELECT value FROM experiment_meta WHERE key = 'channel_index'";
+                Assert.AreEqual("1", Convert.ToString(cmd.ExecuteScalar()));
+                cmd.CommandText = "SELECT value FROM experiment_meta WHERE key = 'valve_letter'";
+                Assert.AreEqual("B", Convert.ToString(cmd.ExecuteScalar()));
+                cmd.CommandText = "SELECT value FROM experiment_meta WHERE key = 'include_down_branch'";
+                Assert.AreEqual("1", Convert.ToString(cmd.ExecuteScalar()));
+
+                // u_byte mapping check: u_pct=20% of default FRatedN=20.0 N -> 4.0 N -> byte 40
+                cmd.CommandText = "SELECT u_byte FROM calibration_summary WHERE direction='up' AND u_pct > 19.9 AND u_pct < 20.1 LIMIT 1";
+                Assert.AreEqual(40L, Convert.ToInt64(cmd.ExecuteScalar()));
+            }
+            finally
+            {
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                try { Directory.Delete(testDir, true); } catch { }
             }
         }
     }

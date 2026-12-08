@@ -438,8 +438,10 @@ namespace ControlGui.Core.TueUsb
                 for (int i = 0; i < 5; i++)
                 {
                     // Map 0..100% chamber pressure response to 500..2900 mV (12-bit 3300 mV ADC)
+                    // placed on the physical STM32-Slave ADC channel wired to valve i.
                     double mv = 500.0 + 24.0 * _mockPlantY[i];
-                    ch[i] = (ushort)Math.Clamp((int)Math.Round(mv * 4095.0 / 3300.0), 0, 4095);
+                    int physCh = Haptic.HapticConstants.GetAdcChannelForValve(i);
+                    ch[physCh] = (ushort)Math.Clamp((int)Math.Round(mv * 4095.0 / 3300.0), 0, 4095);
                 }
                 return ch;
             }

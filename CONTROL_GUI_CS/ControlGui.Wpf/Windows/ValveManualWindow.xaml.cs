@@ -998,7 +998,7 @@ namespace ControlGui.Wpf.Windows
                         _lastAdcSeqSeen = snap.AdcSeq;
                         double[] mv = new double[5];
                         for (int i = 0; i < 5; i++)
-                            mv[i] = snap.AdcChannels[i] * 3300.0 / 4095.0;
+                            mv[i] = snap.AdcChannels[HapticConstants.GetAdcChannelForValve(i)] * 3300.0 / 4095.0;
 
                         _adcHistory.Add(new AdcPlotSample(_plotSw.Elapsed.TotalSeconds, mv));
                         if (_adcHistory.Count > 450)

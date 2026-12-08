@@ -772,14 +772,13 @@ namespace ControlGui.Wpf.Windows
                     if (_logger.IsRecording)
                     {
                         var snap = motor.Snapshot();
-                        ushort[] adcRaw = snap.AdcChannels != null && snap.AdcChannels.Length >= 5
-                            ? (ushort[])snap.AdcChannels.Clone()
-                            : new ushort[5];
+                        ushort[] adcRaw = new ushort[5];
                         double[] adcMv = new double[5];
                         if (snap.AdcAvailable && snap.AdcUpdated && snap.AdcChannels != null && snap.AdcChannels.Length >= 5)
                         {
+                            HapticConstants.RemapAdcToValveOrder(snap.AdcChannels, adcRaw);
                             for (int i = 0; i < 5; i++)
-                                adcMv[i] = snap.AdcChannels[i] * 3300.0 / 4095.0;
+                                adcMv[i] = adcRaw[i] * 3300.0 / 4095.0;
                         }
                         else
                         {
@@ -947,7 +946,7 @@ namespace ControlGui.Wpf.Windows
                         _lastAdcSeqSeen = snap.AdcSeq;
                         double[] mv = new double[5];
                         for (int i = 0; i < 5; i++)
-                            mv[i] = snap.AdcChannels[i] * 3300.0 / 4095.0;
+                            mv[i] = snap.AdcChannels[HapticConstants.GetAdcChannelForValve(i)] * 3300.0 / 4095.0;
 
                         _adcHistory.Add(new AdcPlotSample(_plotSw.Elapsed.TotalSeconds, mv));
                         if (_adcHistory.Count > 450)

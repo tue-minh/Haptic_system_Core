@@ -38,7 +38,9 @@ namespace ControlGui.Core.Haptic
         None = 0,
         ZMinusReturn = 1,
         XPlusReturn = 2,
-        YPlusReturn = 3
+        YPlusReturn = 3,
+        XMinusReturn = 4,
+        YMinusReturn = 5
     }
 
     public record GripperTransitionConfig
@@ -65,6 +67,9 @@ namespace ControlGui.Core.Haptic
         public double ValveThresholdMv { get; init; } = 25.0;
         public bool StreamHapticValves { get; init; } = true;
         public string DbPath { get; init; } = "";
+        public string ChamberTag { get; init; } = "Auto";
+        public int RepeatIndex { get; init; } = 1;
+        public ControlGui.Core.TueUsb.HapticMappingConfig? HapticMapping { get; init; } = null;
     }
 
     public record GripperTransitionSample(
@@ -82,7 +87,10 @@ namespace ControlGui.Core.Haptic
         SensorReading? Right,
         double StepX = double.NaN,
         double StepY = double.NaN,
-        double StepZ = double.NaN
+        double StepZ = double.NaN,
+        byte[]? CmdBytes = null,
+        double[]? CmdForceN = null,
+        double[]? CmdPct = null
     );
 
     public record GripperTransitionOnsets(
@@ -156,11 +164,15 @@ namespace ControlGui.Core.Haptic
             "L_peak_taxel", "L_peak_Fz_N", "L_contact_taxels",
             "R_Fx_N", "R_Fy_N", "R_Fz_N", "R_Fmag_N", "R_Fshear_N", "R_mu",
             "R_cop_x_mm", "R_cop_y_mm", "R_shear_dir_deg", "R_tilt_deg",
-            "R_peak_taxel", "R_peak_Fz_N", "R_contact_taxels"
+            "R_peak_taxel", "R_peak_Fz_N", "R_contact_taxels",
+            "cmd_byte_a", "cmd_byte_b", "cmd_byte_c", "cmd_byte_d", "cmd_byte_e",
+            "cmd_force_a", "cmd_force_b", "cmd_force_c", "cmd_force_d", "cmd_force_e",
+            "cmd_pct_a", "cmd_pct_b", "cmd_pct_c", "cmd_pct_d", "cmd_pct_e"
         };
 
         private readonly MotorWorker _motor;
         private readonly GripperTransitionConfig _cfg;
+        private readonly ControlGui.Core.TueUsb.HapticMappingConfig _mapping;
         private readonly Func<SensorReading?>? _getLeft;
         private readonly Func<SensorReading?>? _getRight;
         private readonly Action<string> _log;
@@ -178,6 +190,7 @@ namespace ControlGui.Core.Haptic
         private GripperTransitionOnsets? _onsets;
         private GripperTransitionStatus _status;
         private int _lastServoPos;
+        private readonly double[] _staticStepPos = { double.NaN, double.NaN, double.NaN };
 
         public GripperTransitionRunner(
             MotorWorker motor,
@@ -191,6 +204,10 @@ namespace ControlGui.Core.Haptic
             _getLeft = getLeft;
             _getRight = getRight;
             _log = log ?? (_ => { });
+
+            _mapping = _cfg.HapticMapping
+                ?? TryReadMappingFromMotor(motor)
+                ?? ControlGui.Core.TueUsb.HapticMappingConfig.Default;
 
             string dbPath = string.IsNullOrWhiteSpace(_cfg.DbPath)
                 ? Path.Combine("recordings", $"gripper_transition_{DateTime.Now:yyyyMMdd_HHmmss}.db")
@@ -307,6 +324,16 @@ namespace ControlGui.Core.Haptic
                 _motor.SetPollingPaused(true);
                 pollingPaused = true;
 
+                // With no stepper motion, sample the CNC position once up front so every row
+                // records the (static) machine coordinates instead of NaN.
+                if (_cfg.MotionMode == GripperMotionMode.None)
+                {
+                    var pos = _motor.StepGetPosDirect() ?? (_motor.Snapshot().X, _motor.Snapshot().Y, _motor.Snapshot().Z);
+                    _staticStepPos[0] = pos.Item1;
+                    _staticStepPos[1] = pos.Item2;
+                    _staticStepPos[2] = pos.Item3;
+                }
+
                 try
                 {
                     _motor.ConfigureSpiAdcDirect(true, 1, _cfg.SpiCsIdx, _cfg.SpiPeriodMs);
@@ -346,31 +373,7 @@ namespace ControlGui.Core.Haptic
                 // 4. Optional post-close stepper excursion (e.g., Z- then return Z, or X+ then return X).
                 if (_cfg.MotionMode != GripperMotionMode.None && !_cts.IsCancellationRequested)
                 {
-                    var origin = _motor.StepGetPosDirect() ?? (_motor.Snapshot().X, _motor.Snapshot().Y, _motor.Snapshot().Z);
-                    double x0 = origin.Item1, y0 = origin.Item2, z0 = origin.Item3;
-                    var (tx, ty, tz, velMmS, accelMmS2, isZ) = ResolveMotionTarget(x0, y0, z0);
-
-                    _motor.StepEnableDirect(true);
-                    ushort feed = (ushort)Math.Clamp(Math.Round(velMmS), 1, 200);
-                    ushort accel = (ushort)Math.Clamp(Math.Round(accelMmS2), 10, 2000);
-                    double dist = Math.Abs(_cfg.MotionDistanceMm);
-                    double stepTimeout = Math.Max(5.0, (dist / Math.Max(0.2, velMmS)) * 2.5 + 3.0);
-
-                    _log($"[gripper-exp] Stepper move ({_cfg.MotionMode}): origin=({x0:F2},{y0:F2},{z0:F2}) -> target=({tx:F2},{ty:F2},{tz:F2}) v={feed} mm/s a={accel} mm/s^2");
-                    IssueStepperMove(tx, ty, tz, feed, accel, isZ);
-                    RunUntilStepperIdle(GripperPhase.MovingOut, _cfg.ClosePos, tx, ty, tz, stepTimeout, st);
-
-                    if (!_cts.IsCancellationRequested && _cfg.HoldAtTargetSec > 0)
-                    {
-                        RunTimedPhase(GripperPhase.HoldAtTarget, _cfg.ClosePos, _cfg.HoldAtTargetSec, st);
-                    }
-
-                    if (!_cts.IsCancellationRequested)
-                    {
-                        _log($"[gripper-exp] Stepper return to origin=({x0:F2},{y0:F2},{z0:F2}) v={feed} mm/s a={accel} mm/s^2");
-                        IssueStepperMove(x0, y0, z0, feed, accel, isZ);
-                        RunUntilStepperIdle(GripperPhase.Returning, _cfg.ClosePos, x0, y0, z0, stepTimeout, st);
-                    }
+                    RunPostCloseExcursion(st);
                 }
 
                 // 5. Release gripper once back at starting stepper position.
@@ -426,6 +429,29 @@ namespace ControlGui.Core.Haptic
             }
         }
 
+        /// <summary>
+        /// Valve drive fraction implied by a commanded force, using the active pressure mapping:
+        /// below threshold the valve is closed (0%), between threshold and rated force it ramps
+        /// linearly 0..100%, and above rated it saturates at 100%.
+        /// </summary>
+        private static double ComputeCommandPercent(double forceN, double fThresh, double fRated)
+        {
+            if (double.IsNaN(forceN) || forceN <= fThresh) return 0.0;
+            double denom = fRated - fThresh;
+            if (denom <= 0.01) return 100.0;
+            return Math.Clamp((forceN - fThresh) / denom * 100.0, 0.0, 100.0);
+        }
+
+        private ControlGui.Core.TueUsb.HapticMappingConfig? TryReadMappingFromMotor(MotorWorker? motor)
+        {
+            try
+            {
+                var map = motor?.Snapshot().HapticMapping;
+                return map;
+            }
+            catch { return null; }
+        }
+
         private (double X, double Y, double Z, double Vel, double Accel, bool IsZ) ResolveMotionTarget(double x0, double y0, double z0)
         {
             double d = Math.Abs(_cfg.MotionDistanceMm);
@@ -434,8 +460,43 @@ namespace ControlGui.Core.Haptic
                 GripperMotionMode.ZMinusReturn => (x0, y0, z0 - d, _cfg.ZVelMmS, _cfg.ZAccelMmS2, true),
                 GripperMotionMode.XPlusReturn => (x0 + d, y0, z0, _cfg.XyVelMmS, _cfg.XyAccelMmS2, false),
                 GripperMotionMode.YPlusReturn => (x0, y0 + d, z0, _cfg.XyVelMmS, _cfg.XyAccelMmS2, false),
+                GripperMotionMode.XMinusReturn => (x0 - d, y0, z0, _cfg.XyVelMmS, _cfg.XyAccelMmS2, false),
+                GripperMotionMode.YMinusReturn => (x0, y0 - d, z0, _cfg.XyVelMmS, _cfg.XyAccelMmS2, false),
                 _ => (x0, y0, z0, _cfg.XyVelMmS, _cfg.XyAccelMmS2, false),
             };
+        }
+
+        /// <summary>
+        /// Shared post-close excursion: move from the origin to the target, optionally dwell,
+        /// then return to the origin. All motion modes (Z-, X+, Y+, X-, Y-) reuse this.
+        /// </summary>
+        private void RunPostCloseExcursion(LoopCounters st)
+        {
+            var origin = _motor.StepGetPosDirect() ?? (_motor.Snapshot().X, _motor.Snapshot().Y, _motor.Snapshot().Z);
+            double x0 = origin.Item1, y0 = origin.Item2, z0 = origin.Item3;
+            var (tx, ty, tz, velMmS, accelMmS2, isZ) = ResolveMotionTarget(x0, y0, z0);
+
+            _motor.StepEnableDirect(true);
+            ushort feed = (ushort)Math.Clamp(Math.Round(velMmS), 1, 200);
+            ushort accel = (ushort)Math.Clamp(Math.Round(accelMmS2), 10, 2000);
+            double dist = Math.Abs(_cfg.MotionDistanceMm);
+            double stepTimeout = Math.Max(5.0, (dist / Math.Max(0.2, velMmS)) * 2.5 + 3.0);
+
+            _log($"[gripper-exp] Stepper move ({_cfg.MotionMode}): origin=({x0:F2},{y0:F2},{z0:F2}) -> target=({tx:F2},{ty:F2},{tz:F2}) v={feed} mm/s a={accel} mm/s^2");
+            IssueStepperMove(tx, ty, tz, feed, accel, isZ);
+            RunUntilStepperIdle(GripperPhase.MovingOut, _cfg.ClosePos, tx, ty, tz, stepTimeout, st);
+
+            if (!_cts.IsCancellationRequested && _cfg.HoldAtTargetSec > 0)
+            {
+                RunTimedPhase(GripperPhase.HoldAtTarget, _cfg.ClosePos, _cfg.HoldAtTargetSec, st);
+            }
+
+            if (!_cts.IsCancellationRequested)
+            {
+                _log($"[gripper-exp] Stepper return to origin=({x0:F2},{y0:F2},{z0:F2}) v={feed} mm/s a={accel} mm/s^2");
+                IssueStepperMove(x0, y0, z0, feed, accel, isZ);
+                RunUntilStepperIdle(GripperPhase.Returning, _cfg.ClosePos, x0, y0, z0, stepTimeout, st);
+            }
         }
 
         private void IssueStepperMove(double x, double y, double z, ushort feedMmS, ushort accelMmS2, bool isZ)
@@ -562,7 +623,7 @@ namespace ControlGui.Core.Haptic
                 var res = _motor.ReadSpiAdcChannelsDirect(_cfg.SpiCsIdx, 0.04);
                 if (res.HasValue)
                 {
-                    raw = res.Value.Channels;
+                    HapticConstants.RemapAdcToValveOrder(res.Value.Channels, raw);
                     for (int c = 0; c < 5; c++)
                         mv[c] = raw[c] * _cfg.VrefMv / 4095.0;
                 }
@@ -584,9 +645,10 @@ namespace ControlGui.Core.Haptic
             double loadPct = fb?.Dynamics.LoadPercent ?? double.NaN;
             double voltV = fb?.Health.VoltageV ?? double.NaN;
 
-            double stepX = double.NaN, stepY = double.NaN, stepZ = double.NaN;
+            double stepX, stepY, stepZ;
             if (_cfg.MotionMode != GripperMotionMode.None)
             {
+                stepX = double.NaN; stepY = double.NaN; stepZ = double.NaN;
                 var stepPos = _motor.StepGetPosDirect();
                 if (stepPos.HasValue)
                 {
@@ -595,17 +657,35 @@ namespace ControlGui.Core.Haptic
                     stepZ = stepPos.Value.Z;
                 }
             }
+            else
+            {
+                stepX = _staticStepPos[0];
+                stepY = _staticStepPos[1];
+                stepZ = _staticStepPos[2];
+            }
 
             var left = SafeRead(_getLeft);
             var right = SafeRead(_getRight);
 
+            var cmdBytes = new byte[5];
+            var cmdForce = new double[5];
+            var cmdPct = new double[5];
             if (_cfg.StreamHapticValves)
             {
                 double nowForSynth = ((left?.Epoch ?? 0.0) >= 1_000_000_000.0 || (right?.Epoch ?? 0.0) >= 1_000_000_000.0)
                     ? epoch
                     : Math.Max(left?.T ?? 0.0, right?.T ?? 0.0);
                 byte[] payload = _synth.Synthesize(left, right, slipAlert: false, tareActive: false, nowSec: nowForSynth);
+                for (int c = 0; c < 5; c++) cmdBytes[c] = payload[c];
                 _motor.WriteFrame(_encoder.Encode(payload));
+            }
+
+            double fThresh = _mapping.FThreshN;
+            double fRated = _mapping.FRatedN;
+            for (int c = 0; c < 5; c++)
+            {
+                cmdForce[c] = cmdBytes[c] / 10.0;
+                cmdPct[c] = ComputeCommandPercent(cmdForce[c], fThresh, fRated);
             }
 
             var sample = new GripperTransitionSample(
@@ -614,7 +694,8 @@ namespace ControlGui.Core.Haptic
                 raw, mv,
                 left,
                 right,
-                stepX, stepY, stepZ);
+                stepX, stepY, stepZ,
+                cmdBytes, cmdForce, cmdPct);
 
             if (!_dbQueue.IsAddingCompleted)
             {
@@ -770,7 +851,8 @@ namespace ControlGui.Core.Haptic
 
             string colDefs = string.Join(",\n", SampleColumns.Select(c =>
                 c == "phase" ? "    [phase] TEXT" :
-                (c.EndsWith("_raw", StringComparison.Ordinal) ? $"    [{c}] INTEGER" : $"    [{c}] REAL")));
+                (c.EndsWith("_raw", StringComparison.Ordinal) || c.StartsWith("cmd_byte_", StringComparison.Ordinal))
+                    ? $"    [{c}] INTEGER" : $"    [{c}] REAL"));
 
             using var cmd = conn.CreateCommand();
             cmd.CommandText = $@"
@@ -814,7 +896,13 @@ namespace ControlGui.Core.Haptic
                 ["spi_period_ms"] = _cfg.SpiPeriodMs.ToString(CultureInfo.InvariantCulture),
                 ["vref_mv"] = _cfg.VrefMv.ToString(CultureInfo.InvariantCulture),
                 ["force_threshold_n"] = _cfg.ForceThresholdN.ToString(CultureInfo.InvariantCulture),
-                ["valve_threshold_mv"] = _cfg.ValveThresholdMv.ToString(CultureInfo.InvariantCulture)
+                ["valve_threshold_mv"] = _cfg.ValveThresholdMv.ToString(CultureInfo.InvariantCulture),
+                ["chamber_tag"] = _cfg.ChamberTag,
+                ["repeat_idx"] = _cfg.RepeatIndex.ToString(CultureInfo.InvariantCulture),
+                ["esp32_v_min"] = _mapping.VMinV.ToString(CultureInfo.InvariantCulture),
+                ["esp32_v_max"] = _mapping.VMaxV.ToString(CultureInfo.InvariantCulture),
+                ["esp32_f_thresh"] = _mapping.FThreshN.ToString(CultureInfo.InvariantCulture),
+                ["esp32_f_rated"] = _mapping.FRatedN.ToString(CultureInfo.InvariantCulture)
             };
 
             using var tx = conn.BeginTransaction();
@@ -843,7 +931,11 @@ namespace ControlGui.Core.Haptic
             var parameters = new SqliteParameter[SampleColumns.Length];
             for (int i = 0; i < SampleColumns.Length; i++)
             {
-                parameters[i] = ins.Parameters.Add($"$p{i}", SampleColumns[i] == "phase" ? SqliteType.Text : SqliteType.Real);
+                string col = SampleColumns[i];
+                SqliteType type = col == "phase" ? SqliteType.Text
+                    : (col.EndsWith("_raw", StringComparison.Ordinal) || col.StartsWith("cmd_byte_", StringComparison.Ordinal)) ? SqliteType.Integer
+                    : SqliteType.Real;
+                parameters[i] = ins.Parameters.Add($"$p{i}", type);
             }
 
             var batch = new List<GripperTransitionSample>(64);
@@ -889,7 +981,14 @@ namespace ControlGui.Core.Haptic
 
             int i = 21;
             i = BindSensor(p, i, s.Left);
-            BindSensor(p, i, s.Right);
+            i = BindSensor(p, i, s.Right);
+
+            for (int c = 0; c < 5; c++)
+                p[i + c].Value = s.CmdBytes != null && c < s.CmdBytes.Length ? (int)s.CmdBytes[c] : 0;
+            for (int c = 0; c < 5; c++)
+                p[i + 5 + c].Value = s.CmdForceN != null && c < s.CmdForceN.Length ? Db(s.CmdForceN[c]) : 0.0;
+            for (int c = 0; c < 5; c++)
+                p[i + 10 + c].Value = s.CmdPct != null && c < s.CmdPct.Length ? Db(s.CmdPct[c]) : 0.0;
         }
 
         private static int BindSensor(SqliteParameter[] p, int i, SensorReading? r)

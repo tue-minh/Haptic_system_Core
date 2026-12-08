@@ -32,6 +32,8 @@ namespace ControlGui.Wpf.Windows
         private SensorLink? _ownRight;
         private bool _uiReady = false;
         private bool _updatingServoUi = false;
+        private bool _autoUpdatingDbPath = false;
+        private bool _dbPathCustomized = false;
 
         private static readonly Brush[] ValveBrushes =
         {
@@ -53,10 +55,7 @@ namespace ControlGui.Wpf.Windows
             _uiReady = true;
 
             SelectMotionMode(initialMotionMode);
-            string prefix = initialMotionMode == GripperMotionMode.None ? "gripper_transition" : "gripper_motion";
-            TxtDbPath.Text = Path.Combine(
-                "recordings",
-                $"{prefix}_{DateTime.Now:yyyyMMdd_HHmmss}.db");
+            TxtDbPath.Text = Path.Combine("recordings", BuildDefaultDbFileName());
 
             RefreshComPorts();
 
@@ -260,6 +259,7 @@ namespace ControlGui.Wpf.Windows
             };
             if (dlg.ShowDialog(this) == true)
             {
+                _dbPathCustomized = true;
                 TxtDbPath.Text = dlg.FileName;
             }
         }
@@ -290,11 +290,12 @@ namespace ControlGui.Wpf.Windows
 
             if (File.Exists(Path.GetFullPath(cfg.DbPath)))
             {
-                string prefix = cfg.MotionMode == GripperMotionMode.None ? "gripper_transition" : "gripper_motion";
                 string fresh = Path.Combine(
                     Path.GetDirectoryName(cfg.DbPath) ?? "recordings",
-                    $"{prefix}_{DateTime.Now:yyyyMMdd_HHmmss}.db");
+                    BuildDefaultDbFileName());
+                _autoUpdatingDbPath = true;
                 TxtDbPath.Text = fresh;
+                _autoUpdatingDbPath = false;
                 cfg = cfg with { DbPath = fresh };
             }
 
@@ -351,6 +352,8 @@ namespace ControlGui.Wpf.Windows
                 GripperMotionMode.ZMinusReturn => "z_minus",
                 GripperMotionMode.XPlusReturn => "x_plus",
                 GripperMotionMode.YPlusReturn => "y_plus",
+                GripperMotionMode.XMinusReturn => "x_minus",
+                GripperMotionMode.YMinusReturn => "y_minus",
                 _ => "none"
             };
             foreach (ComboBoxItem item in CboMotionMode.Items)
@@ -371,23 +374,63 @@ namespace ControlGui.Wpf.Windows
                 "z_minus" => GripperMotionMode.ZMinusReturn,
                 "x_plus" => GripperMotionMode.XPlusReturn,
                 "y_plus" => GripperMotionMode.YPlusReturn,
+                "x_minus" => GripperMotionMode.XMinusReturn,
+                "y_minus" => GripperMotionMode.YMinusReturn,
                 _ => GripperMotionMode.None
             };
         }
 
+        private string GetSelectedChamber()
+        {
+            return (CboChamber?.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Auto";
+        }
+
+        private int GetRepeatIndex()
+        {
+            return int.TryParse(TxtRepeat?.Text, out int n) && n > 0 ? n : 1;
+        }
+
+        private string BuildDefaultDbFileName()
+        {
+            string chamber = GetSelectedChamber();
+            int rep = GetRepeatIndex();
+            return $"exp1a_{chamber}_rep{rep}_{DateTime.Now:yyyyMMdd_HHmmss}.db";
+        }
+
+        /// <summary>
+        /// Auto-regenerates the DB filename from chamber/repeat when the user has not
+        /// manually browsed to or typed a custom path.
+        /// </summary>
+        private void RefreshAutoDbPath()
+        {
+            if (!_uiReady || TxtDbPath == null || _dbPathCustomized) return;
+            _autoUpdatingDbPath = true;
+            TxtDbPath.Text = Path.Combine(
+                Path.GetDirectoryName(TxtDbPath.Text) is { Length: > 0 } dir ? dir : "recordings",
+                BuildDefaultDbFileName());
+            _autoUpdatingDbPath = false;
+        }
+
         private void OnMotionModeChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (!_uiReady || TxtDbPath == null) return;
-            var mode = GetSelectedMotionMode();
-            string curName = Path.GetFileName(TxtDbPath.Text);
-            if (curName.StartsWith("gripper_transition_", StringComparison.OrdinalIgnoreCase) ||
-                curName.StartsWith("gripper_motion_", StringComparison.OrdinalIgnoreCase))
-            {
-                string prefix = mode == GripperMotionMode.None ? "gripper_transition" : "gripper_motion";
-                TxtDbPath.Text = Path.Combine(
-                    Path.GetDirectoryName(TxtDbPath.Text) ?? "recordings",
-                    $"{prefix}_{DateTime.Now:yyyyMMdd_HHmmss}.db");
-            }
+            RefreshAutoDbPath();
+        }
+
+        private void OnChamberChanged(object sender, SelectionChangedEventArgs e)
+        {
+            RefreshAutoDbPath();
+        }
+
+        private void OnRepeatOrChamberChanged(object sender, TextChangedEventArgs e)
+        {
+            RefreshAutoDbPath();
+        }
+
+        private void OnDbPathTextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (!_uiReady || _autoUpdatingDbPath) return;
+            // Any user edit marks the path as custom so we stop auto-regenerating it.
+            _dbPathCustomized = true;
         }
 
         private void OnStepEnableClick(object sender, RoutedEventArgs e)
@@ -492,8 +535,7 @@ namespace ControlGui.Wpf.Windows
             string dbPath = TxtDbPath.Text.Trim();
             if (string.IsNullOrEmpty(dbPath))
             {
-                string prefix = motionMode == GripperMotionMode.None ? "gripper_transition" : "gripper_motion";
-                dbPath = Path.Combine("recordings", $"{prefix}_{DateTime.Now:yyyyMMdd_HHmmss}.db");
+                dbPath = Path.Combine("recordings", BuildDefaultDbFileName());
                 TxtDbPath.Text = dbPath;
             }
 
@@ -516,7 +558,10 @@ namespace ControlGui.Wpf.Windows
                 SampleRateHz = rateHz,
                 SpiCsIdx = csIdx,
                 VrefMv = vref,
-                DbPath = dbPath
+                DbPath = dbPath,
+                ChamberTag = GetSelectedChamber(),
+                RepeatIndex = GetRepeatIndex(),
+                HapticMapping = ResolveMotor()?.Snapshot().HapticMapping
             };
             return true;
         }
