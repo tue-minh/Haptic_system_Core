@@ -7,7 +7,7 @@
 %   plot_bandwidth_sqlite()                                  % auto-loads Valve_A..E in ../ControlGui.Wpf/recordings if found, else file picker (MultiSelect)
 %   plot_bandwidth_sqlite('pick')                            % opens multi-file picker
 %   plot_bandwidth_sqlite('path/to/folder')                  % plots all Valve_*.db (or *.db) in folder together
-%   plot_bandwidth_sqlite('Valve_A.db')                      % single file (detailed + 2nd-order fit + C# summary)
+%   plot_bandwidth_sqlite('Valve_A.db')                      % single file (detailed + 2nd-order fit)
 %   plot_bandwidth_sqlite({'Valve_A.db', 'Valve_B.db', ...}) % multiple files in one chart
 %   plot_bandwidth_sqlite('Valve_A.db', 'Valve_B.db', ...)   % varargin multiple files in one chart
 %
@@ -141,9 +141,6 @@ function res = localProcessDb(dbPath)
         'SELECT t_s, freq_hz, step_idx, is_settling, u_pct, u_byte, ', ...
         'ch0_mv, ch1_mv, ch2_mv, ch3_mv, ch4_mv ', ...
         'FROM samples ORDER BY id ASC']);
-    bodeTbl = fetch(conn, [ ...
-        'SELECT step_idx, freq_hz, n_samples, amp_mv, phase_deg, mag_db, dc_offset_mv ', ...
-        'FROM bode_summary ORDER BY freq_hz ASC']);
 
     if istable(metaTbl)
         keys = string(metaTbl.key);
@@ -154,8 +151,22 @@ function res = localProcessDb(dbPath)
     end
     getMeta = @(k, defVal) localGetMeta(keys, vals, k, defVal);
 
-    chIdx = str2double(getMeta("channel_index", "0"));
-    if isnan(chIdx) || chIdx < 0 || chIdx > 4, chIdx = 0; end
+    [~, baseName, ~] = fileparts(dbPath);
+    shortName = regexprep(baseName, '_', ' ');
+
+    % Determine channel from the filename first (e.g. "..._ch3_ua15..."), else fall back to metadata.
+    chIdx = NaN;
+    tok = regexpi(baseName, '(?:^|[_-])ch([0-4])(?:$|[_-])', 'tokens', 'once');
+    if isempty(tok)
+        tok = regexpi(baseName, 'ch([0-4])', 'tokens', 'once');
+    end
+    if ~isempty(tok)
+        chIdx = str2double(tok{1});
+    end
+    if isnan(chIdx) || chIdx < 0 || chIdx > 4
+        chIdx = str2double(getMeta("channel_index", "0"));
+        if isnan(chIdx) || chIdx < 0 || chIdx > 4, chIdx = 0; end
+    end
     sweepMode = lower(strtrim(getMeta("sweep_mode", "stepped_sine")));
 
     if istable(samplesTbl)
@@ -173,9 +184,6 @@ function res = localProcessDb(dbPath)
         u_pct    = cell2mat(samplesTbl(:, 5));
         ch_mv    = cell2mat(samplesTbl(:, 7 + chIdx));
     end
-
-    [~, baseName, ~] = fileparts(dbPath);
-    shortName = regexprep(baseName, '_', ' ');
 
     % ---- Step Response branch: no Bode fit, read step_summary + step params ----
     isStepMeta = strcmpi(sweepMode, 'step_response');
@@ -311,20 +319,7 @@ function res = localProcessDb(dbPath)
     catch
     end
 
-    % C# bode_summary columns
-    fCs = []; mCs = []; pCs = [];
-    if ~isempty(bodeTbl)
-        if istable(bodeTbl)
-            fCs = double(bodeTbl.freq_hz);
-            mCs = double(bodeTbl.mag_db);
-            pCs = double(bodeTbl.phase_deg);
-        else
-            fCs = cell2mat(bodeTbl(:, 2));
-            mCs = cell2mat(bodeTbl(:, 6));
-            pCs = cell2mat(bodeTbl(:, 5));
-        end
-    end
-
+    % C# bode_summary columns are no longer used; all Bode data comes from the samples table.
     [~, baseName, ~] = fileparts(dbPath);
     shortName = regexprep(baseName, '_', ' ');
 
@@ -348,9 +343,6 @@ function res = localProcessDb(dbPath)
     res.fDense = fDense;
     res.magFit = magFit;
     res.phaseFit = phaseFit;
-    res.fCs = fCs;
-    res.mCs = mCs;
-    res.pCs = pCs;
 end
 
 function localPlotSingle(r)
@@ -369,16 +361,13 @@ function localPlotSingle(r)
     title(sprintf('Exp 1b (%s, Ch%d) — %s', r.sweepMode, r.chIdx, r.dbPath), 'Interpreter', 'none');
     legend('Command u(t) [%]', sprintf('ADC Ch%d [mV]', r.chIdx), 'Location', 'best');
 
-    %% Figure 2: Bode Plot (Measured vs Model Fit & C# bode_summary)
+    %% Figure 2: Bode Plot (Measured vs Model Fit)
     figure('Name', 'Experiment 1b - Bode Plot', 'Color', 'w');
     ax1 = subplot(2, 1, 1);
     semilogx(r.fSorted, r.magDb, 'o', 'LineWidth', 1.4, 'MarkerSize', 6, 'DisplayName', 'Measured (MATLAB)');
     hold on;
     if ~isempty(r.magFit)
         semilogx(r.fDense, r.magFit, '-', 'LineWidth', 1.8, 'DisplayName', '2nd-Order Fit');
-    end
-    if ~isempty(r.fCs)
-        semilogx(r.fCs, r.mCs, 'x--', 'LineWidth', 1.1, 'MarkerSize', 6, 'DisplayName', 'C# GUI Summary');
     end
     yline(-3, '--r', '-3 dB', 'LineWidth', 1.2, 'HandleVisibility', 'off');
     if ~isnan(r.fcHz)
@@ -394,9 +383,6 @@ function localPlotSingle(r)
     hold on;
     if ~isempty(r.phaseFit)
         semilogx(r.fDense, r.phaseFit, '-', 'LineWidth', 1.8, 'DisplayName', '2nd-Order + Delay Fit');
-    end
-    if ~isempty(r.fCs)
-        semilogx(r.fCs, unwrap(deg2rad(r.pCs)) * 180/pi, 'x--', 'LineWidth', 1.1, 'MarkerSize', 6, 'DisplayName', 'C# GUI Summary');
     end
     grid on;
     xlabel('Frequency [Hz]');
