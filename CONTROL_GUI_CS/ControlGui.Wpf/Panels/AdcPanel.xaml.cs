@@ -68,6 +68,26 @@ namespace ControlGui.Wpf.Panels
             }
         }
 
+        public void UpdateLive(ushort[]? rawChannels, double vrefMv, double rateHz, long sampleCount, long readErrors)
+        {
+            BtnApply.IsEnabled = false;
+            BtnRead.IsEnabled = false;
+
+            for (int i = 0; i < _raw.Length; i++)
+            {
+                int raw = rawChannels != null && i < rawChannels.Length
+                    ? Math.Clamp((int)rawChannels[i], 0, 4095)
+                    : 0;
+                _raw[i].Text = $"{raw,4}";
+                _mv[i].Text = $"{raw * vrefMv / 4095.0,7:F1} mV";
+                _bars[i].Value = raw;
+            }
+
+            TxtStatus.Text = $"live exp · samples {sampleCount} · err {readErrors} · {rateHz:F1} Hz";
+            TxtStatus.Foreground = Theme.TextDimBrush;
+            TxtFooter.Text = "live experiment streaming from STM32 SPI slave";
+        }
+
         public void Clear()
         {
             SetAvailable(false, "not connected");

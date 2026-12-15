@@ -48,7 +48,8 @@ namespace ControlGui.Core.Haptic
         Keep = 0,
         Open = 1,
         Close = 2,
-        CustomPos = 3
+        CustomPos = 3,
+        GripToForce = 4
     }
 
     public enum ScheduleStepperDir
@@ -70,6 +71,7 @@ namespace ControlGui.Core.Haptic
         public int GripperTargetPos { get; init; } = MotorConstants.GripperClose;
         public int GripperSpeed { get; init; } = 150;
         public int GripperAccel { get; init; } = 20;
+        public double GripperTargetForceN { get; init; } = 2.0;
         public ScheduleStepperDir StepperDir { get; init; } = ScheduleStepperDir.None;
         public double StepperDistanceMm { get; init; } = 0.0;
         public double StepperVelMmS { get; init; } = 5.0;
@@ -497,7 +499,15 @@ namespace ControlGui.Core.Haptic
                 if (step.DelayStartSec > 0)
                     RunTimedPhase(seenClose ? GripperPhase.Holding : GripperPhase.SettleOpen, currentServoTarget, step.DelayStartSec, st);
 
-                if (!_cts.IsCancellationRequested && step.GripperAction != ScheduleGripperAction.Keep)
+                if (!_cts.IsCancellationRequested && step.GripperAction == ScheduleGripperAction.GripToForce)
+                {
+                    seenClose = true;
+                    int spd = Math.Clamp(step.GripperSpeed, MotorConstants.GripperSpeedMin, MotorConstants.GripperSpeedMax);
+                    int acc = Math.Clamp(step.GripperAccel, MotorConstants.GripperAccelMin, MotorConstants.GripperAccelMax);
+                    double targetForce = Math.Clamp(step.GripperTargetForceN, 0.05, 25.0);
+                    RunGripToForce(targetForce, spd, acc, ref currentServoTarget, st);
+                }
+                else if (!_cts.IsCancellationRequested && step.GripperAction != ScheduleGripperAction.Keep)
                 {
                     int targetPos = step.GripperAction switch
                     {
@@ -549,6 +559,65 @@ namespace ControlGui.Core.Haptic
             }
 
             _activeStepLabel = "";
+        }
+
+        /// <summary>
+        /// Closes toward <see cref="GripperTransitionConfig.ClosePos"/> and stops as soon as either PaXini
+        /// sensor reports at least <paramref name="targetForceN"/> N for two consecutive samples, then
+        /// commands the servo to hold the position where it stopped. Also ends on reaching ClosePos,
+        /// on a grip stall (stopped under heavy load), or on timeout.
+        /// </summary>
+        private void RunGripToForce(double targetForceN, int speed, int accel, ref int currentServoTarget, LoopCounters st)
+        {
+            double moveTimeout = Math.Max(4.0, (Math.Abs(_cfg.ClosePos - currentServoTarget) / Math.Max(1.0, speed)) * 2.5 + 2.0);
+            _motor.ServoMoveDirect(_cfg.ClosePos, speed, accel);
+
+            int forceHits = 0, posStable = 0, stallStable = 0;
+            int prevPos = _lastServoPos;
+            int holdPos = currentServoTarget;
+            double peakForce = 0.0;
+            bool reachedForce = false;
+
+            double start = st.Sw.Elapsed.TotalSeconds;
+            SamplePhase(GripperPhase.Closing, _cfg.ClosePos, st, s =>
+            {
+                double elapsed = st.Sw.Elapsed.TotalSeconds - start;
+                double fL = s.Left != null && !double.IsNaN(s.Left.FMag) ? s.Left.FMag : 0.0;
+                double fR = s.Right != null && !double.IsNaN(s.Right.FMag) ? s.Right.FMag : 0.0;
+                double fMeas = Math.Max(fL, fR);
+                holdPos = s.ServoPos;
+                peakForce = Math.Max(peakForce, fMeas);
+
+                if (fMeas >= targetForceN) forceHits++;
+                else forceHits = 0;
+                if (forceHits >= 2)
+                {
+                    reachedForce = true;
+                    return true;
+                }
+
+                if (Math.Abs(s.ServoPos - _cfg.ClosePos) <= 6) posStable++;
+                else posStable = 0;
+
+                if (elapsed >= 0.6)
+                {
+                    bool stoppedMoving = Math.Abs(s.ServoPos - prevPos) <= 1;
+                    bool heavyLoad = !double.IsNaN(s.ServoLoadPct) && Math.Abs(s.ServoLoadPct) >= 40.0;
+                    if (stoppedMoving && heavyLoad) stallStable++;
+                    else stallStable = 0;
+                }
+                prevPos = s.ServoPos;
+
+                int stallThreshold = Math.Max(10, (int)Math.Round(0.5 * Math.Clamp(_cfg.SampleRateHz, 5, 200)));
+                return posStable >= 2 || stallStable >= stallThreshold || elapsed >= moveTimeout;
+            });
+
+            if (!_cts.IsCancellationRequested)
+            {
+                _motor.ServoMoveDirect(holdPos, speed, accel);
+                currentServoTarget = holdPos;
+                _log($"[gripper-exp] GripToForce {(reachedForce ? "reached" : "stopped")} (F={peakForce:F2} N, target={targetForceN:F2} N) -> holding servo pos {holdPos}");
+            }
         }
 
         private void RunScheduleStepperMove(GripperScheduleStep step, int servoTarget, LoopCounters st)

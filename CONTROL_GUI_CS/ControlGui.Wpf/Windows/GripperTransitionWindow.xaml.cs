@@ -17,6 +17,7 @@ using System.Windows.Threading;
 using ControlGui.Core.Haptic;
 using ControlGui.Core.Motor;
 using ControlGui.Core.Paxini;
+using ControlGui.Core.TueUsb;
 using Microsoft.Win32;
 using Path = System.IO.Path;
 
@@ -48,10 +49,28 @@ namespace ControlGui.Wpf.Windows
             Converters = { new JsonStringEnumConverter() }
         };
 
-        private static readonly Brush[] ValveBrushes =
+        private static readonly (string Name, string Desc, double PadX, double PadY)[] ChamberDefs =
         {
-            Brushes.Crimson, Brushes.DarkOrange, Brushes.SeaGreen, Brushes.RoyalBlue, Brushes.Purple
+            ("A", "A · -Fx Distal Tip",   0.0, -1.0),
+            ("B", "B ·  Fz Medial Mid",   0.0,  0.0),
+            ("C", "C · +Fx Proximal Base", 0.0,  1.0),
+            ("D", "D · -Fy Left Wall",    -1.0,  0.0),
+            ("E", "E · +Fy Right Wall",    1.0,  0.0),
         };
+
+        private static readonly Color[] ChamberColors =
+        {
+            Color.FromRgb(0xD3, 0x2F, 0x2F),
+            Color.FromRgb(0xE6, 0x51, 0x00),
+            Color.FromRgb(0x2E, 0x7D, 0x32),
+            Color.FromRgb(0x15, 0x65, 0xC0),
+            Color.FromRgb(0x6A, 0x1B, 0x9A),
+        };
+
+        private readonly TextBlock[] _valveReadouts = new TextBlock[5];
+        private readonly HapticPayloadSynthesizer _previewSynth = new();
+        private byte[] _lastHapticPayload = new byte[8];
+        private double _activeRunVrefMv = 3300.0;
 
         public GripperTransitionWindow(
             Func<MotorWorker?> getMotor,
@@ -66,6 +85,17 @@ namespace ControlGui.Wpf.Windows
             _log = log ?? (_ => { });
             InitializeComponent();
             _uiReady = true;
+
+            BuildValveReadoutRows();
+
+            PanelMapping.ApplyRequested += (vMin, vMax, fThresh, fRated, saveEeprom) =>
+                ResolveMotor()?.SetHapticMapping(vMin, vMax, fThresh, fRated, saveEeprom);
+            PanelMapping.ReadRequested += () => ResolveMotor()?.ReadHapticMapping();
+            PanelMapping.MappingChanged += _ => DrawHapticValveMap(_lastHapticPayload, PanelMapping.CurrentConfig);
+
+            PanelAdc.ApplyRequested += (enable, busId, csIdx, periodMs) =>
+                ResolveMotor()?.ConfigureSpiAdc(enable, busId, csIdx, periodMs);
+            PanelAdc.ReadRequested += () => ResolveMotor()?.ReadSpiAdc();
 
             ScheduleSteps.CollectionChanged += (_, _) => RefreshStepIndices();
             ScheduleItemsControl.ItemsSource = ScheduleSteps;
@@ -322,6 +352,7 @@ namespace ControlGui.Wpf.Windows
 
             _runner?.Stop();
             _runner?.Dispose();
+            _activeRunVrefMv = cfg.VrefMv;
             _runner = new GripperTransitionRunner(motor, cfg, ResolveLeft, ResolveRight, _log);
             _runner.Start();
 
@@ -429,6 +460,20 @@ namespace ControlGui.Wpf.Windows
                     OpenSettle(), CloseHold(1.5),
                     Move("Y+ Shear", ScheduleStepperDir.YPlus, 5, 1.0),
                     Move("Return Y-", ScheduleStepperDir.YMinus, 5, 0),
+                    Release()
+                },
+                "force_grip" => new List<GripperScheduleStep>
+                {
+                    OpenSettle(),
+                    new()
+                    {
+                        Name = "Grip to 2.0 N",
+                        GripperAction = ScheduleGripperAction.GripToForce,
+                        GripperTargetForceN = 2.0,
+                        GripperSpeed = 150,
+                        GripperAccel = 20,
+                        DelayEndSec = 3.0
+                    },
                     Release()
                 },
                 _ => new List<GripperScheduleStep> { OpenSettle(), CloseHold(3.0), Release() }
@@ -607,6 +652,11 @@ namespace ControlGui.Wpf.Windows
             _dbPathCustomized = true;
         }
 
+        private void OnPingEsp32Click(object sender, RoutedEventArgs e)
+        {
+            ResolveMotor()?.PingHaptic(0x5A);
+        }
+
         private void OnStepEnableClick(object sender, RoutedEventArgs e)
         {
             var motor = ResolveMotor();
@@ -670,7 +720,7 @@ namespace ControlGui.Wpf.Windows
                 DbPath = dbPath,
                 ChamberTag = GetSelectedChamber(),
                 RepeatIndex = GetRepeatIndex(),
-                HapticMapping = ResolveMotor()?.Snapshot().HapticMapping
+                HapticMapping = PanelMapping.CurrentConfig
             };
             return true;
         }
@@ -760,6 +810,24 @@ namespace ControlGui.Wpf.Windows
                 TxtStepperPos.Text = "Stepper: ---";
             }
 
+            var motorSnap = motor?.Snapshot();
+            bool motorConnected = motorSnap != null && motorSnap.Connected;
+            BtnPingEsp32.IsEnabled = motorConnected;
+            PanelMapping.UpdateFromMotor(motorConnected ? motorSnap : null);
+            if (motorSnap != null)
+            {
+                if (motorSnap.HapticPingPending)
+                {
+                    TxtEsp32Ping.Text = "ESP32 ping: waiting...";
+                    TxtEsp32Ping.Foreground = Brushes.Gray;
+                }
+                else if (!string.IsNullOrEmpty(motorSnap.HapticPing))
+                {
+                    TxtEsp32Ping.Text = motorSnap.HapticPing;
+                    TxtEsp32Ping.Foreground = motorSnap.HapticPingOk ? Brushes.ForestGreen : Brushes.Crimson;
+                }
+            }
+
             var externalL = _getLeft();
             var externalR = _getRight();
             BtnLeftConnect.IsEnabled = externalL == null || !externalL.IsActive();
@@ -777,6 +845,8 @@ namespace ControlGui.Wpf.Windows
             bool wantIdleStreamer = !externalConnected && motor != null && motor.Snapshot().Connected && !runnerActive;
             SyncOwnHapticStreamer(wantIdleStreamer);
             _ownHapticStreamer?.UpdateSensors(ResolveLeft(), ResolveRight());
+
+            UpdateRightColumn(motorSnap, motorConnected);
 
             if (_runner == null)
             {
@@ -824,152 +894,217 @@ namespace ControlGui.Wpf.Windows
                 if (!double.IsNaN(s.StepX) && !double.IsNaN(s.StepZ))
                     TxtLiveStep.Text = $"{s.StepX:+0.0;-0.0;0.0} {s.StepY:+0.0;-0.0;0.0} {s.StepZ:+0.0;-0.0;0.0}";
             }
-
-            var samples = _runner.GetLiveSamples(600);
-            DrawForcePlot(samples);
-            DrawValvePlot(samples);
         }
 
-        private void OnCanvasSizeChanged(object sender, SizeChangedEventArgs e)
+        // ------------------------------------------------------------------
+        // Right column: taxel maps, haptic valve position map, ADC level bars
+        // ------------------------------------------------------------------
+
+        private void BuildValveReadoutRows()
         {
-            if (_runner == null) return;
-            var samples = _runner.GetLiveSamples(600);
-            DrawForcePlot(samples);
-            DrawValvePlot(samples);
-        }
-
-        private void DrawForcePlot(List<GripperTransitionSample> samples)
-        {
-            CanvasForce.Children.Clear();
-            double w = CanvasForce.ActualWidth;
-            double h = CanvasForce.ActualHeight;
-            if (w < 40 || h < 40 || samples.Count < 2) return;
-
-            const double padL = 48, padR = 16, padT = 12, padB = 22;
-            double pw = w - padL - padR;
-            double ph = h - padT - padB;
-            if (pw <= 10 || ph <= 10) return;
-
-            double tMin = samples[0].TimeSec;
-            double tMax = Math.Max(tMin + 0.1, samples[^1].TimeSec);
-
-            double fMax = 0.5;
-            foreach (var s in samples)
+            for (int i = 0; i < 5; i++)
             {
-                if (s.Left != null) fMax = Math.Max(fMax, s.Left.FMag);
-                if (s.Right != null) fMax = Math.Max(fMax, s.Right.FMag);
-            }
-            fMax = Math.Ceiling(fMax * 2.0) / 2.0;
+                var grid = new Grid { Margin = new Thickness(0, 1, 0, 1) };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            DrawGrid(CanvasForce, padL, padT, pw, ph, 4);
-            for (int i = 0; i <= 4; i++)
-            {
-                double f = fMax * (4 - i) / 4.0;
-                AddLabel(CanvasForce, $"{f:F2} N", 2, padT + ph * i / 4.0 - 7, Brushes.DimGray);
-            }
-            AddLabel(CanvasForce, $"{tMin:F1} s", padL, padT + ph + 3, Brushes.DimGray);
-            AddLabel(CanvasForce, $"{tMax:F1} s", padL + pw - 40, padT + ph + 3, Brushes.DimGray);
-
-            var leftLine = new Polyline { Stroke = Brushes.RoyalBlue, StrokeThickness = 1.7 };
-            var rightLine = new Polyline { Stroke = Brushes.ForestGreen, StrokeThickness = 1.7 };
-
-            foreach (var s in samples)
-            {
-                double x = padL + (s.TimeSec - tMin) / (tMax - tMin) * pw;
-                if (s.Left != null && !double.IsNaN(s.Left.FMag))
+                var lblName = new TextBlock
                 {
-                    double y = padT + (1.0 - Math.Clamp(s.Left.FMag / fMax, 0.0, 1.0)) * ph;
-                    leftLine.Points.Add(new Point(x, y));
-                }
-                if (s.Right != null && !double.IsNaN(s.Right.FMag))
+                    Text = ChamberDefs[i].Desc,
+                    Foreground = new SolidColorBrush(ChamberColors[i]),
+                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 11,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                };
+                var lblVal = new TextBlock
                 {
-                    double y = padT + (1.0 - Math.Clamp(s.Right.FMag / fMax, 0.0, 1.0)) * ph;
-                    rightLine.Points.Add(new Point(x, y));
-                }
-            }
+                    Text = "F:  0.0 N | Byte:   0 | DAC: 0.00 V",
+                    FontFamily = new FontFamily("Consolas"),
+                    FontSize = 10.5,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0x42, 0x42, 0x42)),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(6, 0, 0, 0)
+                };
 
-            CanvasForce.Children.Add(leftLine);
-            CanvasForce.Children.Add(rightLine);
-        }
+                Grid.SetColumn(lblName, 0);
+                Grid.SetColumn(lblVal, 1);
+                grid.Children.Add(lblName);
+                grid.Children.Add(lblVal);
 
-        private void DrawValvePlot(List<GripperTransitionSample> samples)
-        {
-            CanvasValve.Children.Clear();
-            double w = CanvasValve.ActualWidth;
-            double h = CanvasValve.ActualHeight;
-            if (w < 40 || h < 40 || samples.Count < 2) return;
-
-            const double padL = 48, padR = 16, padT = 12, padB = 22;
-            double pw = w - padL - padR;
-            double ph = h - padT - padB;
-            if (pw <= 10 || ph <= 10) return;
-
-            double tMin = samples[0].TimeSec;
-            double tMax = Math.Max(tMin + 0.1, samples[^1].TimeSec);
-
-            double vMax = 100.0;
-            foreach (var s in samples)
-            {
-                for (int c = 0; c < 5; c++)
-                {
-                    double v = s.AdcMv != null && c < s.AdcMv.Length ? s.AdcMv[c] : double.NaN;
-                    if (!double.IsNaN(v)) vMax = Math.Max(vMax, v);
-                }
-            }
-            vMax = Math.Min(3300.0, Math.Ceiling(vMax / 100.0) * 100.0);
-
-            DrawGrid(CanvasValve, padL, padT, pw, ph, 4);
-            for (int i = 0; i <= 4; i++)
-            {
-                double mv = vMax * (4 - i) / 4.0;
-                AddLabel(CanvasValve, $"{mv:F0} mV", 2, padT + ph * i / 4.0 - 7, Brushes.DimGray);
-            }
-            AddLabel(CanvasValve, $"{tMin:F1} s", padL, padT + ph + 3, Brushes.DimGray);
-            AddLabel(CanvasValve, $"{tMax:F1} s", padL + pw - 40, padT + ph + 3, Brushes.DimGray);
-
-            for (int c = 0; c < 5; c++)
-            {
-                int ch = c;
-                var line = new Polyline { Stroke = ValveBrushes[ch], StrokeThickness = 1.5 };
-                foreach (var s in samples)
-                {
-                    double v = s.AdcMv != null && ch < s.AdcMv.Length ? s.AdcMv[ch] : double.NaN;
-                    if (double.IsNaN(v)) continue;
-                    double x = padL + (s.TimeSec - tMin) / (tMax - tMin) * pw;
-                    double y = padT + (1.0 - Math.Clamp(v / vMax, 0.0, 1.0)) * ph;
-                    line.Points.Add(new Point(x, y));
-                }
-                CanvasValve.Children.Add(line);
-                AddLabel(CanvasValve, $"CH{ch}", padL + 4 + ch * 34, padT + 2, ValveBrushes[ch]);
+                _valveReadouts[i] = lblVal;
+                PanelValveReadouts.Children.Add(grid);
             }
         }
 
-        private static void DrawGrid(Canvas canvas, double padL, double padT, double pw, double ph, int rows)
+        private void UpdateRightColumn(MotorSnapshot? motorSnap, bool motorConnected)
         {
-            for (int i = 0; i <= rows; i++)
+            GripperTransitionStatus? runStatus = _runner?.GetStatus();
+            bool running = runStatus is { Running: true };
+            GripperTransitionSample? live = running ? _runner!.GetLiveSamples(1).LastOrDefault() : null;
+
+            var left = live != null ? live.Left : ResolveLeft();
+            var right = live != null ? live.Right : ResolveRight();
+            ViewTaxelMap.Update(left, right);
+
+            byte[] payload;
+            string wire;
+            if (live?.CmdBytes is { Length: >= 5 } cmd)
             {
-                double y = padT + ph * i / rows;
-                canvas.Children.Add(new Line
-                {
-                    X1 = padL, Y1 = y, X2 = padL + pw, Y2 = y,
-                    Stroke = new SolidColorBrush(Color.FromRgb(236, 236, 236)),
-                    StrokeThickness = 1
-                });
+                payload = new byte[8];
+                Array.Copy(cmd, payload, 5);
+                if (left != null && left.Fz > _previewSynth.ForceThresh) payload[6] |= HapticConstants.FlagLeftContact;
+                if (right != null && right.Fz > _previewSynth.ForceThresh) payload[6] |= HapticConstants.FlagRightContact;
+                wire = "Payload 0x300: " + BitConverter.ToString(payload).Replace("-", " ");
             }
+            else if (_ownHapticStreamer?.GetSnapshot() is { Valves.Length: >= 5 } snapshot)
+            {
+                payload = new byte[8];
+                for (int i = 0; i < 5; i++) payload[i] = snapshot.Valves[i].Raw;
+                payload[6] = snapshot.Flags;
+                wire = "Wire 0x300: " + snapshot.FrameHex;
+            }
+            else
+            {
+                payload = _previewSynth.Synthesize(left, right);
+                wire = "Payload 0x300: " + BitConverter.ToString(payload).Replace("-", " ");
+            }
+
+            var mapCfg = PanelMapping.CurrentConfig;
+            for (int i = 0; i < 5; i++)
+            {
+                double forceN = payload[i] * HapticConstants.ForceLsbN;
+                double dacV = mapCfg.ComputeVoltage(forceN);
+                _valveReadouts[i].Text = $"F: {forceN,4:F1} N | Byte: {payload[i],3} | DAC: {dacV:F2} V";
+            }
+            TxtHapticWire.Text = wire;
+            DrawHapticValveMap(payload, mapCfg);
+
+            if (live != null && runStatus != null)
+                PanelAdc.UpdateLive(live.AdcRaw, _activeRunVrefMv, runStatus.ActualRateHz, runStatus.SampleCount, runStatus.ReadErrors);
+            else if (motorConnected)
+                PanelAdc.Update(motorSnap);
+            else
+                PanelAdc.Clear();
         }
 
-        private static void AddLabel(Canvas canvas, string text, double x, double y, Brush color)
+        private void OnHapticMapSizeChanged(object sender, SizeChangedEventArgs e)
         {
-            var tb = new TextBlock
+            DrawHapticValveMap(_lastHapticPayload, PanelMapping.CurrentConfig);
+        }
+
+        private void DrawHapticValveMap(byte[] payload, HapticMappingConfig mapCfg)
+        {
+            _lastHapticPayload = payload;
+            if (CanvasHapticMap == null || CanvasHapticMap.ActualWidth < 40 || CanvasHapticMap.ActualHeight < 40) return;
+            CanvasHapticMap.Children.Clear();
+
+            double w = CanvasHapticMap.ActualWidth;
+            double h = CanvasHapticMap.ActualHeight;
+            double cx = w / 2.0;
+            double cy = h / 2.0;
+            double r = Math.Max(20.0, Math.Min(w, h) * 0.38);
+
+            // Outer boundary circle (max 25.5 N)
+            var outer = new Ellipse
             {
-                Text = text,
-                FontSize = 10,
-                FontFamily = new FontFamily("Consolas"),
-                Foreground = color
+                Width = r * 2,
+                Height = r * 2,
+                Stroke = new SolidColorBrush(Color.FromRgb(0xBD, 0xBD, 0xBD)),
+                StrokeThickness = 1.2,
+                Fill = new SolidColorBrush(Color.FromArgb(14, 0x90, 0xCA, 0xF9))
             };
-            Canvas.SetLeft(tb, x);
-            Canvas.SetTop(tb, y);
-            canvas.Children.Add(tb);
+            Canvas.SetLeft(outer, cx - r);
+            Canvas.SetTop(outer, cy - r);
+            CanvasHapticMap.Children.Add(outer);
+
+            // Half-scale ring (12.75 N)
+            var inner = new Ellipse
+            {
+                Width = r,
+                Height = r,
+                Stroke = new SolidColorBrush(Color.FromRgb(0xE0, 0xE0, 0xE0)),
+                StrokeThickness = 1.0,
+                StrokeDashArray = new DoubleCollection { 3, 3 }
+            };
+            Canvas.SetLeft(inner, cx - r / 2.0);
+            Canvas.SetTop(inner, cy - r / 2.0);
+            CanvasHapticMap.Children.Add(inner);
+
+            // Crosshair axes
+            var axisStroke = new SolidColorBrush(Color.FromRgb(0xE0, 0xE0, 0xE0));
+            CanvasHapticMap.Children.Add(new Line { X1 = cx - r, Y1 = cy, X2 = cx + r, Y2 = cy, Stroke = axisStroke, StrokeThickness = 1 });
+            CanvasHapticMap.Children.Add(new Line { X1 = cx, Y1 = cy - r, X2 = cx, Y2 = cy + r, Stroke = axisStroke, StrokeThickness = 1 });
+
+            // 5 chamber circles: A(top), B(center), C(bottom), D(left), E(right)
+            double chamberOffset = r * 0.72;
+            for (int i = 0; i < 5; i++)
+            {
+                double px = cx + ChamberDefs[i].PadX * chamberOffset;
+                double py = cy + ChamberDefs[i].PadY * chamberOffset;
+                double forceN = payload[i] * HapticConstants.ForceLsbN;
+                double dacV = mapCfg.ComputeVoltage(forceN);
+                double spanV = Math.Max(0.05, mapCfg.VMaxV - mapCfg.VMinV);
+                double norm = dacV > 0 ? Math.Clamp((dacV - mapCfg.VMinV) / spanV * 0.8 + 0.2, 0.0, 1.0) : 0.0;
+
+                double cr = 13.0 + norm * 8.0;
+                Color baseCol = ChamberColors[i];
+                byte alpha = (byte)(30 + norm * 195);
+
+                var circle = new Ellipse
+                {
+                    Width = cr * 2,
+                    Height = cr * 2,
+                    Fill = new SolidColorBrush(Color.FromArgb(alpha, baseCol.R, baseCol.G, baseCol.B)),
+                    Stroke = new SolidColorBrush(baseCol),
+                    StrokeThickness = norm > 0 ? 2.0 : 1.0
+                };
+                Canvas.SetLeft(circle, px - cr);
+                Canvas.SetTop(circle, py - cr);
+                CanvasHapticMap.Children.Add(circle);
+
+                var lbl = new TextBlock
+                {
+                    Text = ChamberDefs[i].Name,
+                    FontWeight = FontWeights.Bold,
+                    FontSize = 11,
+                    Foreground = norm > 0.55 ? Brushes.White : new SolidColorBrush(baseCol)
+                };
+                Canvas.SetLeft(lbl, px - 4);
+                Canvas.SetTop(lbl, py - 8);
+                CanvasHapticMap.Children.Add(lbl);
+            }
+
+            // Net shear vector: horizontal = Fy (E right, D left), vertical = Fx (C down, A up)
+            double fx = (payload[2] - payload[0]) * HapticConstants.ForceLsbN;
+            double fy = (payload[4] - payload[3]) * HapticConstants.ForceLsbN;
+            double hx = cx + Math.Clamp(fy / HapticConstants.MaxForceN, -1.0, 1.0) * r;
+            double hy = cy + Math.Clamp(fx / HapticConstants.MaxForceN, -1.0, 1.0) * r;
+            var shearBrush = new SolidColorBrush(Color.FromRgb(0x21, 0x21, 0x21));
+
+            CanvasHapticMap.Children.Add(new Line
+            {
+                X1 = cx, Y1 = cy, X2 = hx, Y2 = hy,
+                Stroke = shearBrush,
+                StrokeThickness = 2.2
+            });
+
+            double len = Math.Sqrt((hx - cx) * (hx - cx) + (hy - cy) * (hy - cy));
+            if (len > 6.0)
+            {
+                double ux = (hx - cx) / len, uy = (hy - cy) / len;
+                var head = new Polygon
+                {
+                    Fill = shearBrush,
+                    Points = new PointCollection
+                    {
+                        new Point(hx, hy),
+                        new Point(hx - ux * 9 - uy * 4.5, hy - uy * 9 + ux * 4.5),
+                        new Point(hx - ux * 9 + uy * 4.5, hy - uy * 9 - ux * 4.5)
+                    }
+                };
+                CanvasHapticMap.Children.Add(head);
+            }
         }
     }
 
@@ -991,6 +1126,7 @@ namespace ControlGui.Wpf.Windows
         private string _gripperTargetPosText = "";
         private string _gripperSpeedText = "";
         private string _gripperAccelText = "";
+        private string _gripperTargetForceText = "2.0";
         private ScheduleStepperDir _stepperDir = ScheduleStepperDir.None;
         private string _stepperDistanceText = "";
         private string _stepperVelText = "";
@@ -1003,6 +1139,7 @@ namespace ControlGui.Wpf.Windows
         public string GripperTargetPosText { get => _gripperTargetPosText; set => Set(ref _gripperTargetPosText, value); }
         public string GripperSpeedText { get => _gripperSpeedText; set => Set(ref _gripperSpeedText, value); }
         public string GripperAccelText { get => _gripperAccelText; set => Set(ref _gripperAccelText, value); }
+        public string GripperTargetForceText { get => _gripperTargetForceText; set => Set(ref _gripperTargetForceText, value); }
         public string StepperDistanceText { get => _stepperDistanceText; set => Set(ref _stepperDistanceText, value); }
         public string StepperVelText { get => _stepperVelText; set => Set(ref _stepperVelText, value); }
         public string StepperAccelText { get => _stepperAccelText; set => Set(ref _stepperAccelText, value); }
@@ -1016,6 +1153,9 @@ namespace ControlGui.Wpf.Windows
                 if (!Set(ref _gripperAction, value)) return;
                 Notify(nameof(IsCustomGripperPos));
                 Notify(nameof(IsGripperActive));
+                Notify(nameof(IsGripToForce));
+                Notify(nameof(CustomPosVisibility));
+                Notify(nameof(ForceTargetVisibility));
             }
         }
 
@@ -1031,6 +1171,9 @@ namespace ControlGui.Wpf.Windows
 
         public bool IsCustomGripperPos => GripperAction == ScheduleGripperAction.CustomPos;
         public bool IsGripperActive => GripperAction != ScheduleGripperAction.Keep;
+        public bool IsGripToForce => GripperAction == ScheduleGripperAction.GripToForce;
+        public Visibility CustomPosVisibility => IsGripToForce ? Visibility.Collapsed : Visibility.Visible;
+        public Visibility ForceTargetVisibility => IsGripToForce ? Visibility.Visible : Visibility.Collapsed;
         public bool HasStepperMove => StepperDir != ScheduleStepperDir.None;
 
         private bool Set<T>(ref T field, T value, [CallerMemberName] string? prop = null)
@@ -1059,6 +1202,7 @@ namespace ControlGui.Wpf.Windows
             GripperTargetPosText = step.GripperTargetPos.ToString(CultureInfo.InvariantCulture),
             GripperSpeedText = step.GripperSpeed.ToString(CultureInfo.InvariantCulture),
             GripperAccelText = step.GripperAccel.ToString(CultureInfo.InvariantCulture),
+            GripperTargetForceText = Fmt(step.GripperTargetForceN),
             StepperDir = step.StepperDir,
             StepperDistanceText = Fmt(step.StepperDistanceMm),
             StepperVelText = Fmt(step.StepperVelMmS),
@@ -1089,6 +1233,7 @@ namespace ControlGui.Wpf.Windows
             }
 
             int pos = step.GripperTargetPos, speed = step.GripperSpeed, accel = step.GripperAccel;
+            double force = step.GripperTargetForceN;
             if (GripperAction != ScheduleGripperAction.Keep)
             {
                 if (!TryInt(GripperSpeedText, out speed) || speed < MotorConstants.GripperSpeedMin || speed > MotorConstants.GripperSpeedMax)
@@ -1105,6 +1250,12 @@ namespace ControlGui.Wpf.Windows
                     (!TryInt(GripperTargetPosText, out pos) || pos < MotorConstants.GripperPosMin || pos > MotorConstants.GripperPosMax))
                 {
                     error = prefix + $"gripper position must be an integer {MotorConstants.GripperPosMin}..{MotorConstants.GripperPosMax}.";
+                    return false;
+                }
+                if (GripperAction == ScheduleGripperAction.GripToForce &&
+                    (!TryNum(GripperTargetForceText, out force) || force < 0.05 || force > 25.0))
+                {
+                    error = prefix + "grip target force must be 0.05..25 N.";
                     return false;
                 }
             }
@@ -1139,6 +1290,7 @@ namespace ControlGui.Wpf.Windows
                 GripperTargetPos = pos,
                 GripperSpeed = speed,
                 GripperAccel = accel,
+                GripperTargetForceN = force,
                 StepperDir = StepperDir,
                 StepperDistanceMm = dist,
                 StepperVelMmS = vel,

@@ -2,6 +2,8 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:ControlGui.Wpf.Windows"
+        xmlns:controls="clr-namespace:ControlGui.Wpf.Controls"
+        xmlns:panels="clr-namespace:ControlGui.Wpf.Panels"
         Title="Gripper &amp; Stepper Motion Schedule Experiment — SQLite"
         Height="880" Width="1420"
         WindowStartupLocation="CenterOwner"
@@ -51,6 +53,18 @@
                                    Foreground="#616161" FontWeight="Normal" TextWrapping="Wrap" Margin="0,4,0,0"/>
                         <TextBlock x:Name="TxtSensorStatus" Text="PaXini sensors: not connected" FontSize="11"
                                    Foreground="#616161" FontWeight="Normal" TextWrapping="Wrap" Margin="0,2,0,0"/>
+
+                        <Grid Margin="0,6,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Grid.Column="0" x:Name="BtnPingEsp32" Content="Ping ESP32 (0x301)" Padding="8,2"
+                                    FontWeight="Normal" IsEnabled="False" Click="OnPingEsp32Click"/>
+                            <TextBlock Grid.Column="1" x:Name="TxtEsp32Ping" Text="ESP32 ping: not run" FontSize="11"
+                                       Foreground="#616161" FontWeight="Normal" TextWrapping="Wrap"
+                                       VerticalAlignment="Center" Margin="8,0,0,0"/>
+                        </Grid>
                     </StackPanel>
                 </GroupBox>
 
@@ -131,6 +145,7 @@
                                 <ComboBoxItem Content="Z- Pull &amp; Return" Tag="z_minus"/>
                                 <ComboBoxItem Content="X+ Shear &amp; Return" Tag="x_plus"/>
                                 <ComboBoxItem Content="Y+ Shear &amp; Return" Tag="y_plus"/>
+                                <ComboBoxItem Content="Force Grip (2.0 N) &amp; Hold" Tag="force_grip"/>
                             </ComboBox>
                             <Button Grid.Column="2" x:Name="BtnLoadPreset" Content="Load Preset" FontWeight="Normal" Padding="8,2" Click="OnLoadPresetClick"/>
                         </Grid>
@@ -200,9 +215,13 @@
                                                 <TextBlock Grid.Column="0" Text="Gripper:"/>
                                                 <ComboBox Grid.Column="1" ItemsSource="{x:Static local:ScheduleStepVm.GripperActions}"
                                                           SelectedValue="{Binding GripperAction}"/>
-                                                <TextBlock Grid.Column="2" Text="Pos:"/>
+                                                <TextBlock Grid.Column="2" Text="Pos:" Visibility="{Binding CustomPosVisibility}"/>
                                                 <TextBox Grid.Column="3" Text="{Binding GripperTargetPosText, UpdateSourceTrigger=PropertyChanged}"
-                                                         IsEnabled="{Binding IsCustomGripperPos}"/>
+                                                         IsEnabled="{Binding IsCustomGripperPos}" Visibility="{Binding CustomPosVisibility}"/>
+                                                <TextBlock Grid.Column="2" Text="F(N):" Visibility="{Binding ForceTargetVisibility}"/>
+                                                <TextBox Grid.Column="3" Text="{Binding GripperTargetForceText, UpdateSourceTrigger=PropertyChanged}"
+                                                         ToolTip="Target grip force 0.05..25 N (max of left/right Fmag)"
+                                                         Visibility="{Binding ForceTargetVisibility}"/>
                                                 <TextBlock Grid.Column="4" Text="Spd:"/>
                                                 <TextBox Grid.Column="5" Text="{Binding GripperSpeedText, UpdateSourceTrigger=PropertyChanged}"
                                                          IsEnabled="{Binding IsGripperActive}"/>
@@ -243,6 +262,8 @@
                         </ItemsControl>
                     </StackPanel>
                 </GroupBox>
+
+                <panels:HapticMappingPanel x:Name="PanelMapping" Margin="0,0,0,8"/>
 
                 <GroupBox Header="Sampling &amp; SQLite Logging" FontWeight="Bold" Margin="0,0,0,8">
                     <Grid Margin="6">
@@ -328,9 +349,9 @@
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="8"/>
-                <RowDefinition Height="*" MinHeight="200"/>
+                <RowDefinition Height="*" MinHeight="300"/>
                 <RowDefinition Height="8"/>
-                <RowDefinition Height="*" MinHeight="200"/>
+                <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
             <GroupBox Grid.Row="0" Header="Live readings" FontWeight="Bold">
@@ -378,19 +399,37 @@
 
             <GridSplitter Grid.Row="1" Height="4" HorizontalAlignment="Stretch" Background="#E0E0E0"/>
 
-            <GroupBox Grid.Row="2" Header="PaXini force history — L Fmag (blue) / R Fmag (green)" FontWeight="Bold">
-                <Border Background="#FFFFFF" BorderBrush="#E0E0E0" BorderThickness="1" Margin="4">
-                    <Canvas x:Name="CanvasForce" ClipToBounds="True" SizeChanged="OnCanvasSizeChanged"/>
-                </Border>
+            <GroupBox Grid.Row="2" Header="PaXini Taxel Maps &amp; Haptic Valve Position (SuP / Ring)" FontWeight="Bold">
+                <Grid Margin="6" TextElement.FontWeight="Normal">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1.35*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="1*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <controls:TaxelMapView Grid.Column="0" x:Name="ViewTaxelMap"/>
+
+                    <Rectangle Grid.Column="1" Width="1" Fill="#E0E0E0" HorizontalAlignment="Center"/>
+
+                    <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto">
+                        <StackPanel>
+                            <Border Background="#FFFFFF" BorderBrush="#BDBDBD" BorderThickness="1" CornerRadius="4">
+                                <Canvas x:Name="CanvasHapticMap" MinHeight="210" ClipToBounds="True"
+                                        SizeChanged="OnHapticMapSizeChanged"/>
+                            </Border>
+
+                            <StackPanel x:Name="PanelValveReadouts" Margin="0,6,0,4"/>
+
+                            <TextBlock x:Name="TxtHapticWire" Text="Wire 0x300: ---" FontFamily="Consolas" FontSize="10"
+                                       Foreground="#616161" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
             </GroupBox>
 
             <GridSplitter Grid.Row="3" Height="4" HorizontalAlignment="Stretch" Background="#E0E0E0"/>
 
-            <GroupBox Grid.Row="4" Header="Valve ADC history (mV) — CH0..CH4" FontWeight="Bold">
-                <Border Background="#FFFFFF" BorderBrush="#E0E0E0" BorderThickness="1" Margin="4">
-                    <Canvas x:Name="CanvasValve" ClipToBounds="True" SizeChanged="OnCanvasSizeChanged"/>
-                </Border>
-            </GroupBox>
+            <panels:AdcPanel Grid.Row="4" x:Name="PanelAdc"/>
         </Grid>
     </Grid>
 </Window>

@@ -1197,6 +1197,148 @@ namespace ControlGui.Tests
         }
 
         [TestMethod]
+        public void TestGripperScheduleForceGripMockRun()
+        {
+            string testDir = Path.Combine(Path.GetTempPath(), "ControlGuiTests_GripForce_" + Guid.NewGuid());
+            Directory.CreateDirectory(testDir);
+
+            try
+            {
+                using var worker = new MotorWorker("MOCK_PORT", mock: true, pollHz: 30.0);
+                worker.Start();
+                Thread.Sleep(250);
+
+                Assert.IsTrue(worker.Snapshot().ServoOnline, "mock servo should be online");
+
+                GripperScheduleStep[] BuildSchedule(double targetForceN) => new[]
+                {
+                    new GripperScheduleStep { Name = "Open", GripperAction = ScheduleGripperAction.Open, GripperSpeed = 2000, GripperAccel = 100, DelayEndSec = 0.1 },
+                    new GripperScheduleStep { Name = "GripToForce", GripperAction = ScheduleGripperAction.GripToForce, GripperSpeed = 600, GripperAccel = 50, GripperTargetForceN = targetForceN, DelayEndSec = 0.2 },
+                    new GripperScheduleStep { Name = "Release", GripperAction = ScheduleGripperAction.Open, GripperSpeed = 2000, GripperAccel = 100 }
+                };
+
+                // 1. Force reached: left sensor reports 2.5 N once closing past pos 100.
+                string dbReached = Path.Combine(testDir, "force_reached.db");
+                List<string> logs = new();
+                int lc = 0, rc = 0;
+                SensorReading FakeLeftReached()
+                {
+                    lc++;
+                    double f = worker.Snapshot().ServoPos >= 100 ? 2.5 : 0.0;
+                    return new SensorReading(
+                        lc * 0.02, 0, 0, 0, f, f, 0, double.NaN,
+                        double.NaN, double.NaN, double.NaN, double.NaN,
+                        1, f, 1, null);
+                }
+                SensorReading FakeRightReached()
+                {
+                    rc++;
+                    return new SensorReading(
+                        rc * 0.02, 0, 0, 0, 0.0, 0.0, 0, double.NaN,
+                        double.NaN, double.NaN, double.NaN, double.NaN,
+                        1, 0.0, 1, null);
+                }
+
+                var cfgReached = new GripperTransitionConfig
+                {
+                    OpenPos = 55,
+                    ClosePos = 250,
+                    Speed = 2000,
+                    Accel = 20,
+                    SampleRateHz = 40.0,
+                    DbPath = dbReached,
+                    Schedule = BuildSchedule(2.0)
+                };
+
+                using (var runner = new GripperTransitionRunner(
+                    worker, cfgReached, FakeLeftReached, FakeRightReached, line => logs.Add(line)))
+                {
+                    runner.Start();
+                    var deadline = DateTime.UtcNow.AddSeconds(20);
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        var st = runner.GetStatus();
+                        if (!st.Running && (st.State == "completed" || st.State == "error")) break;
+                        Thread.Sleep(40);
+                    }
+
+                    var final = runner.GetStatus();
+                    Assert.AreEqual("completed", final.State, final.Error);
+                }
+
+                Assert.IsTrue(logs.Any(l => l.Contains("GripToForce reached")),
+                    "logs should contain 'GripToForce reached'; got:\n" + string.Join("\n", logs));
+
+                using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbReached}"))
+                {
+                    conn.Open();
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "SELECT value FROM experiment_meta WHERE key = 'schedule_json'";
+                    string json = Convert.ToString(cmd.ExecuteScalar()) ?? "";
+                    Assert.IsTrue(json.Contains("GripToForce"), $"schedule_json should contain 'GripToForce'; got {json}");
+                }
+
+                // 2. Force not reached: sensors only report 0.5 N while target is 10.0 N.
+                string dbStopped = Path.Combine(testDir, "force_stopped.db");
+                List<string> logsStopped = new();
+                int lc2 = 0, rc2 = 0;
+                SensorReading FakeLeftLow()
+                {
+                    lc2++;
+                    return new SensorReading(
+                        lc2 * 0.02, 0, 0, 0, 0.5, 0.5, 0, double.NaN,
+                        double.NaN, double.NaN, double.NaN, double.NaN,
+                        1, 0.5, 1, null);
+                }
+                SensorReading FakeRightLow()
+                {
+                    rc2++;
+                    return new SensorReading(
+                        rc2 * 0.02, 0, 0, 0, 0.5, 0.5, 0, double.NaN,
+                        double.NaN, double.NaN, double.NaN, double.NaN,
+                        1, 0.5, 1, null);
+                }
+
+                var cfgStopped = new GripperTransitionConfig
+                {
+                    OpenPos = 55,
+                    ClosePos = 250,
+                    Speed = 2000,
+                    Accel = 20,
+                    SampleRateHz = 40.0,
+                    DbPath = dbStopped,
+                    Schedule = BuildSchedule(10.0)
+                };
+
+                using (var runner = new GripperTransitionRunner(
+                    worker, cfgStopped, FakeLeftLow, FakeRightLow, line => logsStopped.Add(line)))
+                {
+                    runner.Start();
+                    var deadline = DateTime.UtcNow.AddSeconds(20);
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        var st = runner.GetStatus();
+                        if (!st.Running && (st.State == "completed" || st.State == "error")) break;
+                        Thread.Sleep(40);
+                    }
+
+                    var final = runner.GetStatus();
+                    Assert.AreEqual("completed", final.State, final.Error);
+                }
+
+                Assert.IsTrue(logsStopped.Any(l => l.Contains("GripToForce stopped")),
+                    "logs should contain 'GripToForce stopped'; got:\n" + string.Join("\n", logsStopped));
+            }
+            finally
+            {
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                try { Directory.Delete(testDir, true); } catch { }
+            }
+        }
+
+        [TestMethod]
         public void TestSupRingMapperAndLogger()
         {
             // Verify I01 paper convention: -Fx->A, Fz->B, +Fx->C, -Fy->D, +Fy->E
