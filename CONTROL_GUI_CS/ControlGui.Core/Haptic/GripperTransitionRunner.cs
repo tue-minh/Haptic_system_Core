@@ -43,6 +43,40 @@ namespace ControlGui.Core.Haptic
         YMinusReturn = 5
     }
 
+    public enum ScheduleGripperAction
+    {
+        Keep = 0,
+        Open = 1,
+        Close = 2,
+        CustomPos = 3
+    }
+
+    public enum ScheduleStepperDir
+    {
+        None = 0,
+        XPlus = 1,
+        XMinus = 2,
+        YPlus = 3,
+        YMinus = 4,
+        ZPlus = 5,
+        ZMinus = 6
+    }
+
+    public record GripperScheduleStep
+    {
+        public string Name { get; init; } = "Step";
+        public double DelayStartSec { get; init; } = 0.0;
+        public ScheduleGripperAction GripperAction { get; init; } = ScheduleGripperAction.Keep;
+        public int GripperTargetPos { get; init; } = MotorConstants.GripperClose;
+        public int GripperSpeed { get; init; } = 150;
+        public int GripperAccel { get; init; } = 20;
+        public ScheduleStepperDir StepperDir { get; init; } = ScheduleStepperDir.None;
+        public double StepperDistanceMm { get; init; } = 0.0;
+        public double StepperVelMmS { get; init; } = 5.0;
+        public double StepperAccelMmS2 { get; init; } = 50.0;
+        public double DelayEndSec { get; init; } = 0.0;
+    }
+
     public record GripperTransitionConfig
     {
         public int OpenPos { get; init; } = MotorConstants.GripperOpen;
@@ -70,6 +104,7 @@ namespace ControlGui.Core.Haptic
         public string ChamberTag { get; init; } = "Auto";
         public int RepeatIndex { get; init; } = 1;
         public ControlGui.Core.TueUsb.HapticMappingConfig? HapticMapping { get; init; } = null;
+        public IReadOnlyList<GripperScheduleStep>? Schedule { get; init; } = null;
     }
 
     public record GripperTransitionSample(
@@ -191,6 +226,7 @@ namespace ControlGui.Core.Haptic
         private GripperTransitionStatus _status;
         private int _lastServoPos;
         private readonly double[] _staticStepPos = { double.NaN, double.NaN, double.NaN };
+        private string _activeStepLabel = "";
 
         public GripperTransitionRunner(
             MotorWorker motor,
@@ -326,9 +362,9 @@ namespace ControlGui.Core.Haptic
 
                 // With no stepper motion, sample the CNC position once up front so every row
                 // records the (static) machine coordinates instead of NaN.
-                if (_cfg.MotionMode == GripperMotionMode.None)
+                if (!HasStepperMotion())
                 {
-                    var pos = _motor.StepGetPosDirect() ?? (_motor.Snapshot().X, _motor.Snapshot().Y, _motor.Snapshot().Z);
+                    var pos =_motor.StepGetPosDirect() ?? (_motor.Snapshot().X, _motor.Snapshot().Y, _motor.Snapshot().Z);
                     _staticStepPos[0] = pos.Item1;
                     _staticStepPos[1] = pos.Item2;
                     _staticStepPos[2] = pos.Item3;
@@ -358,29 +394,36 @@ namespace ControlGui.Core.Haptic
                 double travelSec = Math.Abs(_cfg.ClosePos - _cfg.OpenPos) / Math.Max(1.0, _cfg.Speed);
                 double moveTimeout = Math.Max(4.0, travelSec * 2.5 + 2.0);
 
-                // 1. Open fully and let the sensors settle at the baseline.
-                _motor.ServoMoveDirect(_cfg.OpenPos, _cfg.Speed, _cfg.Accel);
-                RunUntilReached(GripperPhase.Opening, _cfg.OpenPos, moveTimeout, st);
-                RunTimedPhase(GripperPhase.SettleOpen, _cfg.OpenPos, _cfg.SettleOpenSec, st);
-
-                // 2. Close at low velocity, sampling the whole transition.
-                _motor.ServoMoveDirect(_cfg.ClosePos, _cfg.Speed, _cfg.Accel);
-                RunUntilReached(GripperPhase.Closing, _cfg.ClosePos, moveTimeout, st, allowGripStall: true);
-
-                // 3. Hold the closed position so the settle/creep shows up.
-                RunTimedPhase(GripperPhase.Holding, _cfg.ClosePos, _cfg.HoldCloseSec, st);
-
-                // 4. Optional post-close stepper excursion (e.g., Z- then return Z, or X+ then return X).
-                if (_cfg.MotionMode != GripperMotionMode.None && !_cts.IsCancellationRequested)
+                if (_cfg.Schedule is { Count: > 0 } schedule)
                 {
-                    RunPostCloseExcursion(st);
+                    RunCustomSchedule(schedule, snap.ServoPos, moveTimeout, st);
                 }
-
-                // 5. Release gripper once back at starting stepper position.
-                if (_cfg.ReleaseAtEnd && !_cts.IsCancellationRequested)
+                else
                 {
+                    // 1. Open fully and let the sensors settle at the baseline.
                     _motor.ServoMoveDirect(_cfg.OpenPos, _cfg.Speed, _cfg.Accel);
-                    RunUntilReached(GripperPhase.Releasing, _cfg.OpenPos, moveTimeout, st);
+                    RunUntilReached(GripperPhase.Opening, _cfg.OpenPos, moveTimeout, st);
+                    RunTimedPhase(GripperPhase.SettleOpen, _cfg.OpenPos, _cfg.SettleOpenSec, st);
+
+                    // 2. Close at low velocity, sampling the whole transition.
+                    _motor.ServoMoveDirect(_cfg.ClosePos, _cfg.Speed, _cfg.Accel);
+                    RunUntilReached(GripperPhase.Closing, _cfg.ClosePos, moveTimeout, st, allowGripStall: true);
+
+                    // 3. Hold the closed position so the settle/creep shows up.
+                    RunTimedPhase(GripperPhase.Holding, _cfg.ClosePos, _cfg.HoldCloseSec, st);
+
+                    // 4. Optional post-close stepper excursion (e.g., Z- then return Z, or X+ then return X).
+                    if (_cfg.MotionMode != GripperMotionMode.None && !_cts.IsCancellationRequested)
+                    {
+                        RunPostCloseExcursion(st);
+                    }
+
+                    // 5. Release gripper once back at starting stepper position.
+                    if (_cfg.ReleaseAtEnd && !_cts.IsCancellationRequested)
+                    {
+                        _motor.ServoMoveDirect(_cfg.OpenPos, _cfg.Speed, _cfg.Accel);
+                        RunUntilReached(GripperPhase.Releasing, _cfg.OpenPos, moveTimeout, st);
+                    }
                 }
 
                 var onsets = ComputeOnsets(_allSamples);
@@ -406,7 +449,8 @@ namespace ControlGui.Core.Haptic
             }
             finally
             {
-                if (_cts.IsCancellationRequested && _cfg.MotionMode != GripperMotionMode.None)
+                _activeStepLabel = "";
+                if (_cts.IsCancellationRequested && HasStepperMotion())
                 {
                     _motor.StepStopDirect();
                 }
@@ -427,6 +471,110 @@ namespace ControlGui.Core.Haptic
 
                 TimeEndPeriod(1);
             }
+        }
+
+        private bool HasStepperMotion() =>
+            (_cfg.Schedule is { Count: > 0 } sched && sched.Any(s => s.StepperDir != ScheduleStepperDir.None && Math.Abs(s.StepperDistanceMm) > 1e-6))
+            || (_cfg.Schedule is not { Count: > 0 } && _cfg.MotionMode != GripperMotionMode.None);
+
+        /// <summary>
+        /// Runs each schedule step in order: start delay, gripper move, relative stepper move, end delay.
+        /// <c>samples.phase</c> only ever holds <see cref="GripperPhase"/> names.
+        /// </summary>
+        private void RunCustomSchedule(IReadOnlyList<GripperScheduleStep> schedule, int startServoPos, double moveTimeout, LoopCounters st)
+        {
+            int currentServoTarget = startServoPos;
+            bool seenClose = false;
+
+            for (int i = 0; i < schedule.Count; i++)
+            {
+                if (_cts.IsCancellationRequested) break;
+
+                var step = schedule[i];
+                _activeStepLabel = $"Step {i + 1}/{schedule.Count}: {step.Name}";
+                _log($"[gripper-exp] {_activeStepLabel}: gripper={step.GripperAction}, stepper={step.StepperDir} {step.StepperDistanceMm:F2} mm");
+
+                if (step.DelayStartSec > 0)
+                    RunTimedPhase(seenClose ? GripperPhase.Holding : GripperPhase.SettleOpen, currentServoTarget, step.DelayStartSec, st);
+
+                if (!_cts.IsCancellationRequested && step.GripperAction != ScheduleGripperAction.Keep)
+                {
+                    int targetPos = step.GripperAction switch
+                    {
+                        ScheduleGripperAction.Open => _cfg.OpenPos,
+                        ScheduleGripperAction.Close => _cfg.ClosePos,
+                        _ => Math.Clamp(step.GripperTargetPos, MotorConstants.GripperPosMin, MotorConstants.GripperPosMax)
+                    };
+                    int spd = Math.Clamp(step.GripperSpeed, MotorConstants.GripperSpeedMin, MotorConstants.GripperSpeedMax);
+                    int acc = Math.Clamp(step.GripperAccel, MotorConstants.GripperAccelMin, MotorConstants.GripperAccelMax);
+
+                    GripperPhase gPhase;
+                    bool allowStall;
+                    if (step.GripperAction == ScheduleGripperAction.Open)
+                    {
+                        gPhase = (i == 0 && !seenClose) ? GripperPhase.Opening : GripperPhase.Releasing;
+                        allowStall = false;
+                    }
+                    else if (step.GripperAction == ScheduleGripperAction.Close)
+                    {
+                        gPhase = GripperPhase.Closing;
+                        allowStall = true;
+                        seenClose = true;
+                    }
+                    else
+                    {
+                        bool closing = targetPos > currentServoTarget;
+                        gPhase = closing ? GripperPhase.Closing : GripperPhase.Releasing;
+                        allowStall = closing;
+                        seenClose = seenClose || closing;
+                    }
+
+                    double stepMoveTimeout = Math.Max(4.0, (Math.Abs(targetPos - currentServoTarget) / Math.Max(1.0, spd)) * 2.5 + 2.0);
+                    _motor.ServoMoveDirect(targetPos, spd, acc);
+                    RunUntilReached(gPhase, targetPos, stepMoveTimeout, st, allowGripStall: allowStall);
+                    currentServoTarget = targetPos;
+                }
+
+                bool hasStepperMove = step.StepperDir != ScheduleStepperDir.None && Math.Abs(step.StepperDistanceMm) > 1e-6;
+                if (!_cts.IsCancellationRequested && hasStepperMove)
+                    RunScheduleStepperMove(step, currentServoTarget, st);
+
+                if (!_cts.IsCancellationRequested && step.DelayEndSec > 0)
+                {
+                    GripperPhase endPhase = hasStepperMove
+                        ? GripperPhase.HoldAtTarget
+                        : (step.GripperAction == ScheduleGripperAction.Open && !seenClose ? GripperPhase.SettleOpen : GripperPhase.Holding);
+                    RunTimedPhase(endPhase, currentServoTarget, step.DelayEndSec, st);
+                }
+            }
+
+            _activeStepLabel = "";
+        }
+
+        private void RunScheduleStepperMove(GripperScheduleStep step, int servoTarget, LoopCounters st)
+        {
+            var origin = _motor.StepGetPosDirect() ?? (_motor.Snapshot().X, _motor.Snapshot().Y, _motor.Snapshot().Z);
+            double d = Math.Abs(step.StepperDistanceMm);
+            double tx = origin.Item1, ty = origin.Item2, tz = origin.Item3;
+            switch (step.StepperDir)
+            {
+                case ScheduleStepperDir.XPlus: tx += d; break;
+                case ScheduleStepperDir.XMinus: tx -= d; break;
+                case ScheduleStepperDir.YPlus: ty += d; break;
+                case ScheduleStepperDir.YMinus: ty -= d; break;
+                case ScheduleStepperDir.ZPlus: tz += d; break;
+                case ScheduleStepperDir.ZMinus: tz -= d; break;
+            }
+            bool isZ = step.StepperDir is ScheduleStepperDir.ZPlus or ScheduleStepperDir.ZMinus;
+
+            _motor.StepEnableDirect(true);
+            ushort feed = (ushort)Math.Clamp(Math.Round(step.StepperVelMmS), 1, 200);
+            ushort accel = (ushort)Math.Clamp(Math.Round(step.StepperAccelMmS2), 10, 2000);
+            double timeout = Math.Max(5.0, (d / Math.Max(0.2, step.StepperVelMmS)) * 2.5 + 3.0);
+
+            _log($"[gripper-exp] Stepper move ({step.StepperDir}): ({origin.Item1:F2},{origin.Item2:F2},{origin.Item3:F2}) -> ({tx:F2},{ty:F2},{tz:F2}) v={feed} mm/s a={accel} mm/s^2");
+            IssueStepperMove(tx, ty, tz, feed, accel, isZ);
+            RunUntilStepperIdle(GripperPhase.MovingOut, servoTarget, tx, ty, tz, timeout, st);
         }
 
         /// <summary>
@@ -646,7 +794,7 @@ namespace ControlGui.Core.Haptic
             double voltV = fb?.Health.VoltageV ?? double.NaN;
 
             double stepX, stepY, stepZ;
-            if (_cfg.MotionMode != GripperMotionMode.None)
+            if (HasStepperMotion())
             {
                 stepX = double.NaN; stepY = double.NaN; stepZ = double.NaN;
                 var stepPos = _motor.StepGetPosDirect();
@@ -738,7 +886,7 @@ namespace ControlGui.Core.Haptic
         {
             SetStatus(s => s with
             {
-                Phase = sample.Phase.ToString(),
+                Phase = string.IsNullOrEmpty(_activeStepLabel) ? sample.Phase.ToString() : $"{_activeStepLabel} [{sample.Phase}]",
                 PhaseTimeSec = phaseT,
                 ElapsedSec = sample.TimeSec,
                 SampleCount = st.TotalSamples,
@@ -904,6 +1052,12 @@ namespace ControlGui.Core.Haptic
                 ["esp32_f_thresh"] = _mapping.FThreshN.ToString(CultureInfo.InvariantCulture),
                 ["esp32_f_rated"] = _mapping.FRatedN.ToString(CultureInfo.InvariantCulture)
             };
+
+            if (_cfg.Schedule is { Count: > 0 })
+            {
+                meta["schedule_mode"] = "custom";
+                meta["schedule_json"] = System.Text.Json.JsonSerializer.Serialize(_cfg.Schedule);
+            }
 
             using var tx = conn.BeginTransaction();
             foreach (var kv in meta)

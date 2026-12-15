@@ -36,6 +36,10 @@ public partial class App : Application
             e.Args,
             a => string.Equals(a, "--bandwidth", StringComparison.OrdinalIgnoreCase));
 
+        bool gripperSchedule = Array.Exists(
+            e.Args,
+            a => string.Equals(a, "--gripper-schedule", StringComparison.OrdinalIgnoreCase));
+
         bool gripperTransition = Array.Exists(
             e.Args,
             a => string.Equals(a, "--gripper-transition", StringComparison.OrdinalIgnoreCase));
@@ -65,7 +69,7 @@ public partial class App : Application
         {
             win = new StaticCalibrationWindow(() => null) { WindowStartupLocation = WindowStartupLocation.CenterScreen };
         }
-        else if (gripperTransition || gripperMotion)
+        else if (gripperSchedule || gripperTransition || gripperMotion)
         {
             // Standalone experiment GUI: no main window, it manages its own
             // STM32 + two PaXini connections.

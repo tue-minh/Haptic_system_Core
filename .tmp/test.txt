@@ -1,0 +1,8 @@
+﻿  Determining projects to restore...
+  All projects are up-to-date for restore.
+  ControlGui.Core -> D:\Project_VSCode\Haptic_system_Core\CONTROL_GUI_CS\ControlGui.Core\bin\Debug\net8.0\ControlGui.Core.dll
+  ControlGui.Tests -> D:\Project_VSCode\Haptic_system_Core\CONTROL_GUI_CS\ControlGui.Tests\bin\Debug\net8.0\ControlGui.Tests.dll
+Test run for D:\Project_VSCode\Haptic_system_Core\CONTROL_GUI_CS\ControlGui.Tests\bin\Debug\net8.0\ControlGui.Tests.dll (.NETCoreApp,Version=v8.0)
+A total of 1 test files matched the specified pattern.
+
+Passed!  - Failed:     0, Passed:    29, Skipped:     0, Total:    29, Duration: 23 s - ControlGui.Tests.dll (net8.0)

@@ -1,13 +1,14 @@
 <Window x:Class="ControlGui.Wpf.Windows.GripperTransitionWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Gripper Closure Transition Experiment (Exp 2) — Slow Close &amp; SQLite"
-        Height="860" Width="1340"
+        xmlns:local="clr-namespace:ControlGui.Wpf.Windows"
+        Title="Gripper &amp; Stepper Motion Schedule Experiment — SQLite"
+        Height="880" Width="1420"
         WindowStartupLocation="CenterOwner"
         Background="#FAFAFA">
     <Grid Margin="10">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="360"/>
+            <ColumnDefinition Width="430"/>
             <ColumnDefinition Width="10"/>
             <ColumnDefinition Width="*"/>
         </Grid.ColumnDefinitions>
@@ -53,9 +54,9 @@
                     </StackPanel>
                 </GroupBox>
 
-                <GroupBox Header="Gripper motion (STS3215)" FontWeight="Bold" Margin="0,0,0,8">
+                <GroupBox Header="Hardware Setup (Gripper &amp; Stepper)" FontWeight="Bold" Margin="0,0,0,8">
                     <StackPanel Margin="6">
-                        <!-- Servo ID, Scan & Ping -->
+                        <!-- Row 1: Servo ID, Scan & Ping -->
                         <Grid Margin="0,0,0,6">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="58"/>
@@ -75,108 +76,171 @@
                                        Foreground="#757575" FontSize="11" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                         </Grid>
 
-                        <Grid>
+                        <!-- Row 2: Open / Close positions -->
+                        <Grid Margin="0,0,0,4">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="140"/>
+                                <ColumnDefinition Width="84"/>
                                 <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="120"/>
+                                <ColumnDefinition Width="84"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
-
-                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Open position:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="0" Grid.Column="1" x:Name="TxtOpenPos" Text="55" Margin="0,3" FontWeight="Normal"
+                            <TextBlock Grid.Column="0" Text="Open pos:" VerticalAlignment="Center" FontWeight="Normal"/>
+                            <TextBox Grid.Column="1" x:Name="TxtOpenPos" Text="55" Margin="0,3,8,3" FontWeight="Normal"
                                      ToolTip="Servo step for fully open (55..419)"/>
-
-                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Close position:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="1" Grid.Column="1" x:Name="TxtClosePos" Text="420" Margin="0,3" FontWeight="Normal"
+                            <TextBlock Grid.Column="2" Text="Close pos:" VerticalAlignment="Center" FontWeight="Normal"/>
+                            <TextBox Grid.Column="3" x:Name="TxtClosePos" Text="420" Margin="0,3" FontWeight="Normal"
                                      ToolTip="Servo step for fully closed (open+1..420)"/>
+                        </Grid>
 
-                            <TextBlock Grid.Row="2" Grid.Column="0" Text="Close speed (steps/s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="2" Grid.Column="1" x:Name="TxtSpeed" Text="150" Margin="0,3" FontWeight="Normal"
-                                     ToolTip="Low velocity. STS3215 range 100..3000 steps/s"/>
-
-                            <TextBlock Grid.Row="3" Grid.Column="0" Text="Acceleration:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="3" Grid.Column="1" x:Name="TxtAccel" Text="20" Margin="0,3" FontWeight="Normal"
-                                     ToolTip="STS3215 acceleration factor 10..200"/>
-
-                            <TextBlock Grid.Row="4" Grid.Column="0" Text="Settle open (s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="4" Grid.Column="1" x:Name="TxtSettle" Text="1.5" Margin="0,3" FontWeight="Normal"
-                                     ToolTip="Baseline recording once the gripper reaches the open position"/>
-
-                            <TextBlock Grid.Row="5" Grid.Column="0" Text="Hold closed (s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="5" Grid.Column="1" x:Name="TxtHold" Text="3" Margin="0,3" FontWeight="Normal"
-                                     ToolTip="Keep sampling at the closed position after the servo stops"/>
-
-                            <CheckBox Grid.Row="6" Grid.Column="0" Grid.ColumnSpan="2" x:Name="ChkRelease"
-                                      Content="Return to open position at the end" IsChecked="True" FontWeight="Normal" Margin="0,6,0,2"/>
+                        <!-- Row 3: Stepper enable + position -->
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="108"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Grid.Column="0" x:Name="BtnStepEnable" Content="Enable Stepper" Margin="0,4,6,2" FontWeight="Normal"
+                                    IsEnabled="False" Click="OnStepEnableClick"/>
+                            <TextBlock Grid.Column="1" x:Name="TxtStepperPos"
+                                       Text="Stepper: ---" VerticalAlignment="Center" FontFamily="Consolas" FontSize="11"
+                                       Foreground="#616161" FontWeight="Normal" Margin="0,4,0,2"/>
                         </Grid>
                     </StackPanel>
                 </GroupBox>
 
-                <GroupBox Header="Stepper Motion (Post-Close)" FontWeight="Bold" Margin="0,0,0,8">
+                <GroupBox Header="Motion Schedule" FontWeight="Bold" Margin="0,0,0,8">
                     <StackPanel Margin="6">
-                        <Grid Margin="0,0,0,4">
+                        <!-- Row 1: toolbar -->
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                            <Button x:Name="BtnAddStep" Content="+ Add Step" Background="#2E7D32" Foreground="White" FontWeight="Bold"
+                                    Padding="10,3" Margin="0,0,6,0" Click="OnAddStepClick"/>
+                            <Button x:Name="BtnSaveSchedule" Content="Save JSON" FontWeight="Normal" Padding="8,3" Margin="0,0,6,0" Click="OnSaveScheduleClick"/>
+                            <Button x:Name="BtnLoadSchedule" Content="Load JSON" FontWeight="Normal" Padding="8,3" Margin="0,0,6,0" Click="OnLoadScheduleClick"/>
+                            <Button x:Name="BtnClearSchedule" Content="Clear" FontWeight="Normal" Padding="8,3" Click="OnClearScheduleClick"/>
+                        </StackPanel>
+
+                        <!-- Row 2: preset bar -->
+                        <Grid Margin="0,0,0,8">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="108"/>
+                                <ColumnDefinition Width="50"/>
                                 <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Motion mode:" VerticalAlignment="Center" FontWeight="Normal"/>
-                            <ComboBox Grid.Column="1" x:Name="CboMotionMode" FontWeight="Normal" SelectionChanged="OnMotionModeChanged">
-                                <ComboBoxItem Content="None (Close &amp; Hold only)" Tag="none" IsSelected="True"/>
-                                <ComboBoxItem Content="Close → Z- → Return Z → Release" Tag="z_minus"/>
-                                <ComboBoxItem Content="Close → X+ → Return X → Release" Tag="x_plus"/>
-                                <ComboBoxItem Content="Close → Y+ → Return Y → Release" Tag="y_plus"/>
-                                <ComboBoxItem Content="Close → X- → Return X → Release" Tag="x_minus"/>
-                                <ComboBoxItem Content="Close → Y- → Return Y → Release" Tag="y_minus"/>
+                            <TextBlock Grid.Column="0" Text="Preset:" VerticalAlignment="Center" FontWeight="Normal"/>
+                            <ComboBox Grid.Column="1" x:Name="CboPreset" FontWeight="Normal" Margin="0,0,6,0">
+                                <ComboBoxItem Content="Transition (Close &amp; Hold)" Tag="transition" IsSelected="True"/>
+                                <ComboBoxItem Content="Z- Pull &amp; Return" Tag="z_minus"/>
+                                <ComboBoxItem Content="X+ Shear &amp; Return" Tag="x_plus"/>
+                                <ComboBoxItem Content="Y+ Shear &amp; Return" Tag="y_plus"/>
                             </ComboBox>
+                            <Button Grid.Column="2" x:Name="BtnLoadPreset" Content="Load Preset" FontWeight="Normal" Padding="8,2" Click="OnLoadPresetClick"/>
                         </Grid>
 
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="108"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="92"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
+                        <!-- Step cards -->
+                        <ItemsControl x:Name="ScheduleItemsControl">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border BorderBrush="#CFD8DC" BorderThickness="1" CornerRadius="4" Background="#FFFFFF"
+                                            Padding="6" Margin="0,0,0,6" TextElement.FontWeight="Normal">
+                                        <Border.Resources>
+                                            <Style TargetType="TextBox">
+                                                <Setter Property="Margin" Value="2,2,6,2"/>
+                                                <Setter Property="VerticalContentAlignment" Value="Center"/>
+                                            </Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="VerticalAlignment" Value="Center"/>
+                                                <Setter Property="FontSize" Value="11"/>
+                                            </Style>
+                                            <Style TargetType="ComboBox">
+                                                <Setter Property="Margin" Value="2,2,6,2"/>
+                                            </Style>
+                                        </Border.Resources>
+                                        <StackPanel>
+                                            <!-- Top row -->
+                                            <Grid Margin="0,0,0,2">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="{Binding IndexLabel}" FontWeight="Bold" FontSize="13" Margin="0,0,6,0"/>
+                                                <TextBox Grid.Column="1" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}"/>
+                                                <Button Grid.Column="2" Content="▲" Width="24" Margin="0,2,2,2" Tag="{Binding}" ToolTip="Move up" Click="OnMoveStepUpClick"/>
+                                                <Button Grid.Column="3" Content="▼" Width="24" Margin="0,2,2,2" Tag="{Binding}" ToolTip="Move down" Click="OnMoveStepDownClick"/>
+                                                <Button Grid.Column="4" Content="✕" Width="24" Margin="0,2,0,2" Tag="{Binding}" Foreground="#C62828" ToolTip="Delete step" Click="OnDeleteStepClick"/>
+                                            </Grid>
 
-                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Distance (mm):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="0" Grid.Column="1" x:Name="TxtMotionDist" Text="10" Margin="0,3,6,3" FontWeight="Normal"
-                                     ToolTip="Excursion distance along Z-, X+, or Y+ in mm"/>
-                            <TextBlock Grid.Row="0" Grid.Column="2" Text="Hold peak (s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="0" Grid.Column="3" x:Name="TxtHoldTarget" Text="1.0" Margin="0,3" FontWeight="Normal"
-                                     ToolTip="Dwell time at Z-/X+/Y+ before returning"/>
+                                            <!-- Delays row -->
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="Start delay (s):"/>
+                                                <TextBox Grid.Column="1" Text="{Binding DelayStartText, UpdateSourceTrigger=PropertyChanged}"/>
+                                                <TextBlock Grid.Column="2" Text="End delay (s):"/>
+                                                <TextBox Grid.Column="3" Text="{Binding DelayEndText, UpdateSourceTrigger=PropertyChanged}"/>
+                                            </Grid>
 
-                            <TextBlock Grid.Row="1" Grid.Column="0" Text="X/Y Vel (mm/s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="1" Grid.Column="1" x:Name="TxtXyVel" Text="5" Margin="0,3,6,3" FontWeight="Normal"/>
-                            <TextBlock Grid.Row="1" Grid.Column="2" Text="X/Y Accel:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="1" Grid.Column="3" x:Name="TxtXyAccel" Text="50" Margin="0,3" FontWeight="Normal"/>
+                                            <!-- Gripper row -->
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="1.6*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="Gripper:"/>
+                                                <ComboBox Grid.Column="1" ItemsSource="{x:Static local:ScheduleStepVm.GripperActions}"
+                                                          SelectedValue="{Binding GripperAction}"/>
+                                                <TextBlock Grid.Column="2" Text="Pos:"/>
+                                                <TextBox Grid.Column="3" Text="{Binding GripperTargetPosText, UpdateSourceTrigger=PropertyChanged}"
+                                                         IsEnabled="{Binding IsCustomGripperPos}"/>
+                                                <TextBlock Grid.Column="4" Text="Spd:"/>
+                                                <TextBox Grid.Column="5" Text="{Binding GripperSpeedText, UpdateSourceTrigger=PropertyChanged}"
+                                                         IsEnabled="{Binding IsGripperActive}"/>
+                                                <TextBlock Grid.Column="6" Text="Acc:"/>
+                                                <TextBox Grid.Column="7" Text="{Binding GripperAccelText, UpdateSourceTrigger=PropertyChanged}"
+                                                         IsEnabled="{Binding IsGripperActive}"/>
+                                            </Grid>
 
-                            <TextBlock Grid.Row="2" Grid.Column="0" Text="Z Vel (mm/s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="2" Grid.Column="1" x:Name="TxtZVel" Text="2" Margin="0,3,6,3" FontWeight="Normal"/>
-                            <TextBlock Grid.Row="2" Grid.Column="2" Text="Z Accel:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                            <TextBox Grid.Row="2" Grid.Column="3" x:Name="TxtZAccel" Text="50" Margin="0,3" FontWeight="Normal"/>
-
-                            <Button Grid.Row="3" Grid.Column="0" x:Name="BtnStepEnable" Content="Enable Stepper" Margin="0,4,6,2" FontWeight="Normal"
-                                    IsEnabled="False" Click="OnStepEnableClick"/>
-                            <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" x:Name="TxtStepperPos"
-                                       Text="Stepper: ---" VerticalAlignment="Center" FontFamily="Consolas" FontSize="11"
-                                       Foreground="#616161" FontWeight="Normal" Margin="0,4,0,2"/>
-                        </Grid>
+                                            <!-- Stepper row -->
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="1.4*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="Dir:"/>
+                                                <ComboBox Grid.Column="1" ItemsSource="{x:Static local:ScheduleStepVm.StepperDirs}"
+                                                          SelectedValue="{Binding StepperDir}"/>
+                                                <TextBlock Grid.Column="2" Text="Dist (mm):"/>
+                                                <TextBox Grid.Column="3" Text="{Binding StepperDistanceText, UpdateSourceTrigger=PropertyChanged}"
+                                                         IsEnabled="{Binding HasStepperMove}"/>
+                                                <TextBlock Grid.Column="4" Text="Vel:"/>
+                                                <TextBox Grid.Column="5" Text="{Binding StepperVelText, UpdateSourceTrigger=PropertyChanged}"
+                                                         IsEnabled="{Binding HasStepperMove}"/>
+                                                <TextBlock Grid.Column="6" Text="Acc:"/>
+                                                <TextBox Grid.Column="7" Text="{Binding StepperAccelText, UpdateSourceTrigger=PropertyChanged}"
+                                                         IsEnabled="{Binding HasStepperMove}"/>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
                     </StackPanel>
                 </GroupBox>
 

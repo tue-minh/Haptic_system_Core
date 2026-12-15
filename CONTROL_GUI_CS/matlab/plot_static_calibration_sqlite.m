@@ -5,7 +5,7 @@
 %   u_on (valve opening threshold), slope, R^2, hysteresis  for each valve.
 %
 % Usage:
-%   plot_static_calibration_sqlite()                                    % auto-loads Valve_A..E in recordings, else picker
+%   plot_static_calibration_sqlite()                                    % opens multi-file picker (select 1 or more .db files) and plots
 %   plot_static_calibration_sqlite('pick')                              % multi-file picker
 %   plot_static_calibration_sqlite('path/to/folder')                   % all static_cal_valve*.db / *.db in folder
 %   plot_static_calibration_sqlite('static_cal_valveA_20260101_...db') % single file
@@ -130,7 +130,7 @@ function dbPaths = localPickFiles(startDir)
     if isfolder(startDir)
         filterSpec = fullfile(startDir, '*.db');
     end
-    [f, p] = uigetfile(filterSpec, 'Select Static Calibration SQLite DB(s)', 'MultiSelect', 'on');
+    [f, p] = uigetfile(filterSpec, 'Select Static Calibration SQLite DB(s) (Ctrl/Shift for multi-select)', 'MultiSelect', 'on');
     if isequal(f, 0)
         return;
     end
@@ -371,6 +371,9 @@ function localPlotHinhPtheoU(results, mvOffset, mvToKpa) %#ok<INUSD>
     figure('Name', sprintf('Experiment 0 - Hình P theo u (%d valves)', n), ...
         'Color', 'w', 'Position', [80, 80, 1280, 560]);
 
+    valveLetters = cellfun(@(r) string(r.valveLetter), results);
+    hasDupValve = numel(unique(valveLetters)) < numel(valveLetters);
+
     % Chart 1: Up branch (nhánh lên)
     axUp = subplot(1, 2, 1);
     hold on;
@@ -378,13 +381,17 @@ function localPlotHinhPtheoU(results, mvOffset, mvToKpa) %#ok<INUSD>
     for i = 1:n
         r = results{i};
         c = colors(i, :);
+        dispName = sprintf('Valve %s', r.valveLetter);
+        if hasDupValve
+            dispName = r.label;
+        end
         if ~isempty(r.uUp)
             errorbar(r.uUp, r.pUp, r.sUp, '-o', 'Color', c, 'LineWidth', 1.4, ...
-                'MarkerSize', 4, 'CapSize', 4, 'DisplayName', sprintf('Valve %s', r.valveLetter));
+                'MarkerSize', 4, 'CapSize', 4, 'DisplayName', dispName);
             uFitRange = linspace(r.upFitRange(1), r.upFitRange(2), 100);
             plot(uFitRange, polyval(r.upFit, uFitRange), '--', 'Color', c, 'LineWidth', 1.0, ...
                 'HandleVisibility', 'off');
-            legendUp{end+1} = sprintf('Valve %s (R^2=%.3f)', r.valveLetter, r.upStats.r2); %#ok<AGROW>
+            legendUp{end+1} = sprintf('%s (R^2=%.3f)', dispName, r.upStats.r2); %#ok<AGROW>
         end
     end
     grid on; box on;
@@ -392,7 +399,7 @@ function localPlotHinhPtheoU(results, mvOffset, mvToKpa) %#ok<INUSD>
     ylabel(sprintf('Response P [%s]', unit));
     title('Nhánh lên (Up: u_{min} \rightarrow u_{max})');
     if ~isempty(legendUp)
-        legend(legendUp, 'Location', 'best', 'FontSize', 9);
+        legend(legendUp, 'Location', 'best', 'FontSize', 9, 'Interpreter', 'none');
     end
 
     % Chart 2: Down branch (nhánh xuống)
@@ -402,13 +409,17 @@ function localPlotHinhPtheoU(results, mvOffset, mvToKpa) %#ok<INUSD>
     for i = 1:n
         r = results{i};
         c = colors(i, :);
+        dispName = sprintf('Valve %s', r.valveLetter);
+        if hasDupValve
+            dispName = r.label;
+        end
         if ~isempty(r.uDn)
             errorbar(r.uDn, r.pDn, r.sDn, '-s', 'Color', c, 'LineWidth', 1.4, ...
-                'MarkerSize', 4, 'CapSize', 4, 'DisplayName', sprintf('Valve %s', r.valveLetter));
+                'MarkerSize', 4, 'CapSize', 4, 'DisplayName', dispName);
             uFitRange = linspace(r.dnFitRange(1), r.dnFitRange(2), 100);
             plot(uFitRange, polyval(r.downFit, uFitRange), '--', 'Color', c, 'LineWidth', 1.0, ...
                 'HandleVisibility', 'off');
-            legendDn{end+1} = sprintf('Valve %s (R^2=%.3f)', r.valveLetter, r.downStats.r2); %#ok<AGROW>
+            legendDn{end+1} = sprintf('%s (R^2=%.3f)', dispName, r.downStats.r2); %#ok<AGROW>
         end
     end
     grid on; box on;
@@ -416,7 +427,7 @@ function localPlotHinhPtheoU(results, mvOffset, mvToKpa) %#ok<INUSD>
     ylabel(sprintf('Response P [%s]', unit));
     title('Nhánh xuống (Down: u_{max} \rightarrow u_{min})');
     if ~isempty(legendDn)
-        legend(legendDn, 'Location', 'best', 'FontSize', 9);
+        legend(legendDn, 'Location', 'best', 'FontSize', 9, 'Interpreter', 'none');
     end
 
     linkaxes([axUp, axDn], 'xy');

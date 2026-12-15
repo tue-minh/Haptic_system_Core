@@ -1092,6 +1092,111 @@ namespace ControlGui.Tests
         }
 
         [TestMethod]
+        public void TestGripperScheduleMockRun()
+        {
+            string testDir = Path.Combine(Path.GetTempPath(), "ControlGuiTests_GripSchedule_" + Guid.NewGuid());
+            Directory.CreateDirectory(testDir);
+            string dbPath = Path.Combine(testDir, "schedule.db");
+
+            try
+            {
+                using var worker = new MotorWorker("MOCK_PORT", mock: true, pollHz: 30.0);
+                worker.Start();
+                Thread.Sleep(250);
+
+                Assert.IsTrue(worker.Snapshot().ServoOnline, "mock servo should be online");
+
+                SensorReading Make(int n) => new(
+                    n * 0.02, 0, 0.4, 0.1, 1.5, 1.6, 0.4, 0.27,
+                    double.NaN, double.NaN, double.NaN, double.NaN,
+                    1, 1.5, 1, null);
+
+                int tick = 0;
+                SensorReading Fake() { tick++; return Make(tick); }
+
+                var schedule = new[]
+                {
+                    new GripperScheduleStep { Name = "Open & Settle", GripperAction = ScheduleGripperAction.Open, GripperSpeed = 2000, GripperAccel = 100, DelayEndSec = 0.2 },
+                    new GripperScheduleStep { Name = "Close & Hold", DelayStartSec = 0.1, GripperAction = ScheduleGripperAction.Close, GripperSpeed = 2000, GripperAccel = 100, DelayEndSec = 0.2 },
+                    new GripperScheduleStep { Name = "Z- Pull", GripperAction = ScheduleGripperAction.Keep, StepperDir = ScheduleStepperDir.ZMinus, StepperDistanceMm = 6.0, StepperVelMmS = 30.0, StepperAccelMmS2 = 500.0, DelayEndSec = 0.2 },
+                    new GripperScheduleStep { Name = "Z+ Return", GripperAction = ScheduleGripperAction.Keep, StepperDir = ScheduleStepperDir.ZPlus, StepperDistanceMm = 6.0, StepperVelMmS = 30.0, StepperAccelMmS2 = 500.0 },
+                    new GripperScheduleStep { Name = "Release", GripperAction = ScheduleGripperAction.Open, GripperSpeed = 2000, GripperAccel = 100 }
+                };
+
+                var cfg = new GripperTransitionConfig
+                {
+                    OpenPos = 55,
+                    ClosePos = 250,
+                    Speed = 2000,
+                    Accel = 20,
+                    SampleRateHz = 40.0,
+                    DbPath = dbPath,
+                    Schedule = schedule
+                };
+
+                using var runner = new GripperTransitionRunner(worker, cfg, Fake, Fake, _ => { });
+                runner.Start();
+                var deadline = DateTime.UtcNow.AddSeconds(20);
+                while (DateTime.UtcNow < deadline)
+                {
+                    var st = runner.GetStatus();
+                    if (!st.Running && (st.State == "completed" || st.State == "error")) break;
+                    Thread.Sleep(40);
+                }
+
+                var final = runner.GetStatus();
+                Assert.AreEqual("completed", final.State, final.Error);
+                Assert.IsTrue(final.SampleCount > 10, $"expected samples, got {final.SampleCount}");
+
+                Assert.IsTrue(File.Exists(dbPath));
+                using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}");
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+
+                // samples.phase must only hold GripperPhase names (MATLAB compatibility).
+                cmd.CommandText = "SELECT DISTINCT phase FROM samples";
+                var phases = new HashSet<string>();
+                using (var r = cmd.ExecuteReader())
+                    while (r.Read()) phases.Add(r.GetString(0));
+                foreach (var p in phases)
+                    Assert.IsTrue(Enum.TryParse<GripperPhase>(p, out _), $"unexpected phase '{p}'");
+                foreach (var expected in new[] { "Opening", "SettleOpen", "Closing", "Holding", "MovingOut", "HoldAtTarget", "Releasing" })
+                    Assert.IsTrue(phases.Contains(expected), $"phase {expected} missing; got {string.Join(",", phases)}");
+
+                // Z- pull reaches at least -4 mm and the Z+ step returns to ~0.
+                cmd.CommandText = "SELECT MIN(step_z_mm) FROM samples";
+                double minZ = Convert.ToDouble(cmd.ExecuteScalar());
+                Assert.IsTrue(minZ <= -4.0, $"min step_z_mm {minZ} should be <= -4.0");
+                cmd.CommandText = "SELECT step_z_mm FROM samples ORDER BY id DESC LIMIT 1";
+                double lastZ = Convert.ToDouble(cmd.ExecuteScalar());
+                Assert.IsTrue(Math.Abs(lastZ) <= 0.5, $"last step_z_mm {lastZ} should return to ~0");
+
+                // Schedule metadata.
+                cmd.CommandText = "SELECT value FROM experiment_meta WHERE key = 'schedule_mode'";
+                Assert.AreEqual("custom", Convert.ToString(cmd.ExecuteScalar()));
+                cmd.CommandText = "SELECT value FROM experiment_meta WHERE key = 'schedule_json'";
+                string json = Convert.ToString(cmd.ExecuteScalar()) ?? "";
+                Assert.IsFalse(string.IsNullOrWhiteSpace(json), "schedule_json should be non-empty");
+                Assert.IsTrue(json.Contains("Z- Pull"), "schedule_json should contain 'Z- Pull'");
+                using (var doc = System.Text.Json.JsonDocument.Parse(json))
+                {
+                    Assert.AreEqual(5, doc.RootElement.GetArrayLength());
+                    Assert.AreEqual("Open & Settle", doc.RootElement[0].GetProperty("Name").GetString());
+                }
+
+                cmd.CommandText = "SELECT COUNT(*) FROM transition_summary";
+                Assert.IsTrue(Convert.ToInt64(cmd.ExecuteScalar()) > 0);
+            }
+            finally
+            {
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                try { Directory.Delete(testDir, true); } catch { }
+            }
+        }
+
+        [TestMethod]
         public void TestSupRingMapperAndLogger()
         {
             // Verify I01 paper convention: -Fx->A, Fz->B, +Fx->C, -Fy->D, +Fy->E
