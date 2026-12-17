@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("ControlGui.Core")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+836d06ab8c058a53980bc969f112c91127760a5f")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+6fe21cc89b585e26971fe07322705e2525b9e13f")]
 [assembly: System.Reflection.AssemblyProductAttribute("ControlGui.Core")]
 [assembly: System.Reflection.AssemblyTitleAttribute("ControlGui.Core")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
