@@ -16,7 +16,7 @@ namespace ControlGui.Core.Motor
         public const int GripperPosMin = 55;
         public const int GripperPosMax = 420;
 
-        public const int GripperSpeedMin = 100;
+        public const int GripperSpeedMin = 1;
         public const int GripperSpeedMax = 3000;
 
         public const int GripperAccelMin = 10;

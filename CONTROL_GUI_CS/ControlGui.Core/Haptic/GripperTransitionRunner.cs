@@ -107,6 +107,25 @@ namespace ControlGui.Core.Haptic
         public int RepeatIndex { get; init; } = 1;
         public ControlGui.Core.TueUsb.HapticMappingConfig? HapticMapping { get; init; } = null;
         public IReadOnlyList<GripperScheduleStep>? Schedule { get; init; } = null;
+
+        // Slow-ramp options (static force-pressure experiment); defaults keep legacy behaviour.
+        public int? OpenSpeed { get; init; } = null;
+        public int? OpenAccel { get; init; } = null;
+        public int? InitOpenSpeed { get; init; } = null;
+        public bool AllowGripStall { get; init; } = true;
+        public double? MaxForceStopN { get; init; } = null;
+        public int Cycles { get; init; } = 1;
+
+        // Staircase hold (static 1a): StaircaseSteps is clamped to >= 2 when used.
+        public bool UseStaircase { get; init; } = false;
+        public int StaircaseSteps { get; init; } = 8;
+        public double StepHoldSec { get; init; } = 2.5;
+        public double StepSettleSec { get; init; } = 1.0;
+
+        public int ResolvedOpenSpeed => OpenSpeed ?? Speed;
+        public int ResolvedOpenAccel => OpenAccel ?? Accel;
+        public int ResolvedInitOpenSpeed => InitOpenSpeed ?? Speed;
+        public string ExperimentType => !AllowGripStall || OpenSpeed.HasValue ? "static_force_pressure" : "gripper_transition";
     }
 
     public record GripperTransitionSample(
@@ -390,7 +409,7 @@ namespace ControlGui.Core.Haptic
                 };
 
                 SetStatus(s => s with { Running = true, State = "running", Error = "", Phase = GripperPhase.Opening.ToString() });
-                _log($"[gripper-exp] Started: open={_cfg.OpenPos}, close={_cfg.ClosePos}, speed={_cfg.Speed} steps/s, fs={sampleRate:F1} Hz -> {_cfg.DbPath}");
+                _log($"[gripper-exp] Started: open={_cfg.OpenPos}, close={_cfg.ClosePos}, close/open speed={_cfg.Speed}/{_cfg.ResolvedOpenSpeed} steps/s, cycles={Math.Max(1, _cfg.Cycles)}, fs={sampleRate:F1} Hz -> {_cfg.DbPath}");
 
                 _lastServoPos = snap.ServoPos;
                 double travelSec = Math.Abs(_cfg.ClosePos - _cfg.OpenPos) / Math.Max(1.0, _cfg.Speed);
@@ -402,29 +421,57 @@ namespace ControlGui.Core.Haptic
                 }
                 else
                 {
+                    int openSpeed = _cfg.ResolvedOpenSpeed, openAccel = _cfg.ResolvedOpenAccel;
+                    int initSpeed = _cfg.ResolvedInitOpenSpeed;
+                    double initOpenTimeout = MoveTimeoutSec(_cfg, initSpeed);
+                    double closeTimeout = MoveTimeoutSec(_cfg, _cfg.Speed);
+                    double openTimeout = MoveTimeoutSec(_cfg, openSpeed);
+                    int cycles = Math.Max(1, _cfg.Cycles);
+
                     // 1. Open fully and let the sensors settle at the baseline.
-                    _motor.ServoMoveDirect(_cfg.OpenPos, _cfg.Speed, _cfg.Accel);
-                    RunUntilReached(GripperPhase.Opening, _cfg.OpenPos, moveTimeout, st);
+                    _motor.ServoMoveDirect(_cfg.OpenPos, initSpeed, _cfg.Accel);
+                    RunUntilReached(GripperPhase.Opening, _cfg.OpenPos, initOpenTimeout, st, stopWhenSettled: true);
                     RunTimedPhase(GripperPhase.SettleOpen, _cfg.OpenPos, _cfg.SettleOpenSec, st);
 
-                    // 2. Close at low velocity, sampling the whole transition.
-                    _motor.ServoMoveDirect(_cfg.ClosePos, _cfg.Speed, _cfg.Accel);
-                    RunUntilReached(GripperPhase.Closing, _cfg.ClosePos, moveTimeout, st, allowGripStall: true);
-
-                    // 3. Hold the closed position so the settle/creep shows up.
-                    RunTimedPhase(GripperPhase.Holding, _cfg.ClosePos, _cfg.HoldCloseSec, st);
-
-                    // 4. Optional post-close stepper excursion (e.g., Z- then return Z, or X+ then return X).
-                    if (_cfg.MotionMode != GripperMotionMode.None && !_cts.IsCancellationRequested)
+                    if (_cfg.UseStaircase)
                     {
-                        RunPostCloseExcursion(st);
+                        RunStaircase(st, cycles);
                     }
-
-                    // 5. Release gripper once back at starting stepper position.
-                    if (_cfg.ReleaseAtEnd && !_cts.IsCancellationRequested)
+                    else
                     {
-                        _motor.ServoMoveDirect(_cfg.OpenPos, _cfg.Speed, _cfg.Accel);
-                        RunUntilReached(GripperPhase.Releasing, _cfg.OpenPos, moveTimeout, st);
+                        for (int cycle = 1; cycle <= cycles && !_cts.IsCancellationRequested; cycle++)
+                        {
+                            bool last = cycle == cycles;
+
+                            // 2. Close at low velocity, sampling the whole transition.
+                            _motor.ServoMoveDirect(_cfg.ClosePos, _cfg.Speed, _cfg.Accel);
+                            int holdPos = _cfg.ClosePos;
+                            bool forceStop = RunUntilReached(GripperPhase.Closing, _cfg.ClosePos, closeTimeout, st,
+                                _cfg.AllowGripStall, _cfg.MaxForceStopN, stopWhenSettled: !_cfg.AllowGripStall);
+                            if (forceStop && !_cts.IsCancellationRequested)
+                            {
+                                holdPos = _lastServoPos;
+                                _motor.ServoMoveDirect(holdPos, _cfg.Speed, _cfg.Accel);
+                                _log($"[gripper-exp] Cycle {cycle}/{cycles}: force stop (>= {_cfg.MaxForceStopN:F2} N) at servo pos {holdPos}");
+                            }
+
+                            // 3. Hold the closed position so the settle/creep shows up.
+                            RunTimedPhase(GripperPhase.Holding, holdPos, _cfg.HoldCloseSec, st);
+
+                            // 4. Optional post-close stepper excursion (e.g., Z- then return Z, or X+ then return X).
+                            if (_cfg.MotionMode != GripperMotionMode.None && !_cts.IsCancellationRequested)
+                            {
+                                RunPostCloseExcursion(st);
+                            }
+
+                            // 5. Release gripper (always between cycles; after the last one only if ReleaseAtEnd).
+                            if ((!last || _cfg.ReleaseAtEnd) && !_cts.IsCancellationRequested)
+                            {
+                                _motor.ServoMoveDirect(_cfg.OpenPos, openSpeed, openAccel);
+                                RunUntilReached(GripperPhase.Releasing, _cfg.OpenPos, openTimeout, st, stopWhenSettled: true);
+                                if (!last) RunTimedPhase(GripperPhase.SettleOpen, _cfg.OpenPos, _cfg.SettleOpenSec, st);
+                            }
+                        }
                     }
                 }
 
@@ -763,17 +810,110 @@ namespace ControlGui.Core.Haptic
                 (st.Sw.Elapsed.TotalSeconds - start) >= durationSec);
         }
 
-        private void RunUntilReached(GripperPhase phase, int target, double timeoutSec, LoopCounters st, bool allowGripStall = false)
+        /// <summary>Per-move timeout: nominal travel time x2.5 + 3 s, so very slow ramps never time out early.</summary>
+        public static double MoveTimeoutSec(GripperTransitionConfig cfg, int speed) =>
+            Math.Abs(cfg.ClosePos - cfg.OpenPos) / Math.Max(1.0, speed) * 2.5 + 3.0;
+
+        /// <summary>Evenly spaced servo positions from <paramref name="openPos"/> to <paramref name="closePos"/> (steps clamped to >= 2, so steps + 1 values).</summary>
+        public static int[] BuildStaircaseTargets(int openPos, int closePos, int steps)
+        {
+            steps = Math.Max(2, steps);
+            return Enumerable.Range(0, steps + 1)
+                .Select(i => i == steps ? closePos : openPos + (int)Math.Round((closePos - openPos) * (double)i / steps))
+                .ToArray();
+        }
+
+        /// <summary>
+        /// Staircase hold: close step by step (Closing), optionally hold at the peak, then open step by step
+        /// (Releasing), holding <see cref="GripperTransitionConfig.StepHoldSec"/> at every step.
+        /// </summary>
+        private void RunStaircase(LoopCounters st, int cycles)
+        {
+            int steps = Math.Max(2, _cfg.StaircaseSteps);
+            int[] targets = BuildStaircaseTargets(_cfg.OpenPos, _cfg.ClosePos, steps);
+            int openSpeed = _cfg.ResolvedOpenSpeed, openAccel = _cfg.ResolvedOpenAccel;
+            double StepTimeout(int speed) => Math.Abs(_cfg.ClosePos - _cfg.OpenPos) / (double)steps / Math.Max(1.0, speed) * 2.5 + 3.0;
+
+            for (int cycle = 1; cycle <= cycles && !_cts.IsCancellationRequested; cycle++)
+            {
+                bool last = cycle == cycles;
+
+                // Loading: stop early on force limit so unloading starts from the reached step.
+                int reachedIdx = 0;
+                for (int k = 1; k <= steps && !_cts.IsCancellationRequested; k++)
+                {
+                    _motor.ServoMoveDirect(targets[k], _cfg.Speed, _cfg.Accel);
+                    bool forceStop = RunUntilReached(GripperPhase.Closing, targets[k], StepTimeout(_cfg.Speed), st,
+                        allowGripStall: false, maxForceStopN: _cfg.MaxForceStopN, stopWhenSettled: true);
+                    reachedIdx = k;
+
+                    int holdPos = targets[k];
+                    if (forceStop && !_cts.IsCancellationRequested)
+                    {
+                        holdPos = _lastServoPos;
+                        _motor.ServoMoveDirect(holdPos, _cfg.Speed, _cfg.Accel);
+                        _log($"[gripper-exp] Cycle {cycle}/{cycles}: force stop (>= {_cfg.MaxForceStopN:F2} N) at step {k}/{steps}, servo pos {holdPos}");
+                    }
+                    RunTimedPhase(GripperPhase.Closing, holdPos, _cfg.StepHoldSec, st);
+                    if (forceStop) break;
+                }
+
+                if (_cfg.HoldCloseSec > 0 && !_cts.IsCancellationRequested)
+                    RunTimedPhase(GripperPhase.Holding, targets[reachedIdx], _cfg.HoldCloseSec, st);
+
+                // Unloading: step back down one level at a time (the peak step is already held).
+                if (!last || _cfg.ReleaseAtEnd)
+                {
+                    for (int k = Math.Max(0, reachedIdx - 1); k >= 0 && !_cts.IsCancellationRequested; k--)
+                    {
+                        _motor.ServoMoveDirect(targets[k], openSpeed, openAccel);
+                        RunUntilReached(GripperPhase.Releasing, targets[k], StepTimeout(openSpeed), st,
+                            allowGripStall: false, stopWhenSettled: true);
+                        RunTimedPhase(GripperPhase.Releasing, targets[k], _cfg.StepHoldSec, st);
+                    }
+                }
+
+                if (!last && _cfg.SettleOpenSec > 0 && !_cts.IsCancellationRequested)
+                    RunTimedPhase(GripperPhase.SettleOpen, _cfg.OpenPos, _cfg.SettleOpenSec, st);
+            }
+        }
+
+        /// <returns>True if the move ended because <paramref name="maxForceStopN"/> was reached on 2 consecutive samples.</returns>
+        /// <param name="stopWhenSettled">Also end once the servo has not moved >= 2 steps for 1.5 s (object resistance or end-stop), after at least 1 s.</param>
+        private bool RunUntilReached(GripperPhase phase, int target, double timeoutSec, LoopCounters st,
+            bool allowGripStall = false, double? maxForceStopN = null, bool stopWhenSettled = false)
         {
             double start = st.Sw.Elapsed.TotalSeconds;
             int stable = 0;
             int stallStable = 0;
+            int forceHits = 0;
+            bool forceStopped = false;
             int prevPos = _lastServoPos;
+            int lastMovedPos = _lastServoPos;
+            double lastMovedTime = 0.0;
             SamplePhase(phase, target, st, s =>
             {
                 double elapsed = st.Sw.Elapsed.TotalSeconds - start;
                 if (Math.Abs(s.ServoPos - target) <= 6) stable++;
                 else stable = 0;
+
+                if (Math.Abs(s.ServoPos - lastMovedPos) >= 2)
+                {
+                    lastMovedPos = s.ServoPos;
+                    lastMovedTime = elapsed;
+                }
+                if (stopWhenSettled && elapsed >= 1.0 && elapsed - lastMovedTime >= 1.5) return true;
+
+                if (maxForceStopN.HasValue)
+                {
+                    double f = Math.Max(s.Left?.FMag ?? 0, s.Right?.FMag ?? 0);
+                    forceHits = f >= maxForceStopN.Value ? forceHits + 1 : 0;
+                    if (forceHits >= 2)
+                    {
+                        forceStopped = true;
+                        return true;
+                    }
+                }
 
                 if (allowGripStall && elapsed >= 0.6)
                 {
@@ -790,6 +930,7 @@ namespace ControlGui.Core.Haptic
                 int stallThreshold = Math.Max(10, (int)Math.Round(0.5 * Math.Clamp(_cfg.SampleRateHz, 5, 200)));
                 return stable >= 2 || (allowGripStall && stallStable >= stallThreshold) || elapsed >= timeoutSec;
             });
+            return forceStopped;
         }
 
         private void SamplePhase(
@@ -1114,6 +1255,17 @@ namespace ControlGui.Core.Haptic
                 ["vref_mv"] = _cfg.VrefMv.ToString(CultureInfo.InvariantCulture),
                 ["force_threshold_n"] = _cfg.ForceThresholdN.ToString(CultureInfo.InvariantCulture),
                 ["valve_threshold_mv"] = _cfg.ValveThresholdMv.ToString(CultureInfo.InvariantCulture),
+                ["close_speed"] = _cfg.Speed.ToString(CultureInfo.InvariantCulture),
+                ["open_speed"] = _cfg.ResolvedOpenSpeed.ToString(CultureInfo.InvariantCulture),
+                ["close_accel"] = _cfg.Accel.ToString(CultureInfo.InvariantCulture),
+                ["open_accel"] = _cfg.ResolvedOpenAccel.ToString(CultureInfo.InvariantCulture),
+                ["cycles"] = Math.Max(1, _cfg.Cycles).ToString(CultureInfo.InvariantCulture),
+                ["max_force_stop_n"] = _cfg.MaxForceStopN?.ToString(CultureInfo.InvariantCulture) ?? "",
+                ["experiment_type"] = _cfg.ExperimentType,
+                ["ramp_mode"] = _cfg.UseStaircase ? "staircase" : "continuous",
+                ["staircase_steps"] = Math.Max(2, _cfg.StaircaseSteps).ToString(CultureInfo.InvariantCulture),
+                ["step_hold_sec"] = _cfg.StepHoldSec.ToString(CultureInfo.InvariantCulture),
+                ["step_settle_sec"] = _cfg.StepSettleSec.ToString(CultureInfo.InvariantCulture),
                 ["chamber_tag"] = _cfg.ChamberTag,
                 ["repeat_idx"] = _cfg.RepeatIndex.ToString(CultureInfo.InvariantCulture),
                 ["esp32_v_min"] = _mapping.VMinV.ToString(CultureInfo.InvariantCulture),

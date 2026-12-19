@@ -48,6 +48,10 @@ public partial class App : Application
             e.Args,
             a => string.Equals(a, "--gripper-motion", StringComparison.OrdinalIgnoreCase));
 
+        bool gripperStaticFp = Array.Exists(
+            e.Args,
+            a => string.Equals(a, "--gripper-static-fp", StringComparison.OrdinalIgnoreCase));
+
         bool valveManual = Array.Exists(
             e.Args,
             a => string.Equals(a, "--valve-manual", StringComparison.OrdinalIgnoreCase));
@@ -68,6 +72,13 @@ public partial class App : Application
         else if (staticCalibration)
         {
             win = new StaticCalibrationWindow(() => null) { WindowStartupLocation = WindowStartupLocation.CenterScreen };
+        }
+        else if (gripperStaticFp)
+        {
+            win = new GripperStaticForceWindow(() => null, () => null, () => null)
+            {
+                WindowStartupLocation = WindowStartupLocation.CenterScreen
+            };
         }
         else if (gripperSchedule || gripperTransition || gripperMotion)
         {
