@@ -28,6 +28,7 @@ namespace ControlGui.Core.Haptic
         HoldAtTarget,
         Returning,
         Releasing,
+        Manual,
         Done,
         Stopped,
         Error
@@ -116,6 +117,9 @@ namespace ControlGui.Core.Haptic
         public double? MaxForceStopN { get; init; } = null;
         public int Cycles { get; init; } = 1;
 
+        // Manual static force-pressure recording: sensors only, no servo/stepper commands or feedback.
+        public bool ManualSensorOnly { get; init; } = false;
+
         // Staircase hold (static 1a): StaircaseSteps is clamped to >= 2 when used.
         public bool UseStaircase { get; init; } = false;
         public int StaircaseSteps { get; init; } = 8;
@@ -125,7 +129,7 @@ namespace ControlGui.Core.Haptic
         public int ResolvedOpenSpeed => OpenSpeed ?? Speed;
         public int ResolvedOpenAccel => OpenAccel ?? Accel;
         public int ResolvedInitOpenSpeed => InitOpenSpeed ?? Speed;
-        public string ExperimentType => !AllowGripStall || OpenSpeed.HasValue ? "static_force_pressure" : "gripper_transition";
+        public string ExperimentType => ManualSensorOnly ? "static_fp_manual" : !AllowGripStall || OpenSpeed.HasValue ? "static_force_pressure" : "gripper_transition";
     }
 
     public record GripperTransitionSample(
@@ -372,7 +376,7 @@ namespace ControlGui.Core.Haptic
                     SetStatus(s => s with { Running = false, State = "error", Error = "STM32 motor link is not connected" });
                     return;
                 }
-                if (!snap.ServoOnline)
+                if (!_cfg.ManualSensorOnly && !snap.ServoOnline)
                 {
                     SetStatus(s => s with { Running = false, State = "error", Error = "Gripper servo is offline (scan/ping it first)" });
                     return;
@@ -408,68 +412,77 @@ namespace ControlGui.Core.Haptic
                     Dt = 1.0 / sampleRate
                 };
 
-                SetStatus(s => s with { Running = true, State = "running", Error = "", Phase = GripperPhase.Opening.ToString() });
-                _log($"[gripper-exp] Started: open={_cfg.OpenPos}, close={_cfg.ClosePos}, close/open speed={_cfg.Speed}/{_cfg.ResolvedOpenSpeed} steps/s, cycles={Math.Max(1, _cfg.Cycles)}, fs={sampleRate:F1} Hz -> {_cfg.DbPath}");
-
-                _lastServoPos = snap.ServoPos;
-                double travelSec = Math.Abs(_cfg.ClosePos - _cfg.OpenPos) / Math.Max(1.0, _cfg.Speed);
-                double moveTimeout = Math.Max(4.0, travelSec * 2.5 + 2.0);
-
-                if (_cfg.Schedule is { Count: > 0 } schedule)
+                if (_cfg.ManualSensorOnly)
                 {
-                    RunCustomSchedule(schedule, snap.ServoPos, moveTimeout, st);
+                    SetStatus(s => s with { Running = true, State = "running", Error = "", Phase = GripperPhase.Manual.ToString() });
+                    _log($"[gripper-exp] Started manual static force-pressure recording: chamber={_cfg.ChamberTag}, fs={sampleRate:F1} Hz -> {_cfg.DbPath}");
+                    SamplePhase(GripperPhase.Manual, 0, st, _ => false);
                 }
                 else
                 {
-                    int openSpeed = _cfg.ResolvedOpenSpeed, openAccel = _cfg.ResolvedOpenAccel;
-                    int initSpeed = _cfg.ResolvedInitOpenSpeed;
-                    double initOpenTimeout = MoveTimeoutSec(_cfg, initSpeed);
-                    double closeTimeout = MoveTimeoutSec(_cfg, _cfg.Speed);
-                    double openTimeout = MoveTimeoutSec(_cfg, openSpeed);
-                    int cycles = Math.Max(1, _cfg.Cycles);
+                    SetStatus(s => s with { Running = true, State = "running", Error = "", Phase = GripperPhase.Opening.ToString() });
+                    _log($"[gripper-exp] Started: open={_cfg.OpenPos}, close={_cfg.ClosePos}, close/open speed={_cfg.Speed}/{_cfg.ResolvedOpenSpeed} steps/s, cycles={Math.Max(1, _cfg.Cycles)}, fs={sampleRate:F1} Hz -> {_cfg.DbPath}");
 
-                    // 1. Open fully and let the sensors settle at the baseline.
-                    _motor.ServoMoveDirect(_cfg.OpenPos, initSpeed, _cfg.Accel);
-                    RunUntilReached(GripperPhase.Opening, _cfg.OpenPos, initOpenTimeout, st, stopWhenSettled: true);
-                    RunTimedPhase(GripperPhase.SettleOpen, _cfg.OpenPos, _cfg.SettleOpenSec, st);
+                    _lastServoPos = snap.ServoPos;
+                    double travelSec = Math.Abs(_cfg.ClosePos - _cfg.OpenPos) / Math.Max(1.0, _cfg.Speed);
+                    double moveTimeout = Math.Max(4.0, travelSec * 2.5 + 2.0);
 
-                    if (_cfg.UseStaircase)
+                    if (_cfg.Schedule is { Count: > 0 } schedule)
                     {
-                        RunStaircase(st, cycles);
+                        RunCustomSchedule(schedule, snap.ServoPos, moveTimeout, st);
                     }
                     else
                     {
-                        for (int cycle = 1; cycle <= cycles && !_cts.IsCancellationRequested; cycle++)
+                        int openSpeed = _cfg.ResolvedOpenSpeed, openAccel = _cfg.ResolvedOpenAccel;
+                        int initSpeed = _cfg.ResolvedInitOpenSpeed;
+                        double initOpenTimeout = MoveTimeoutSec(_cfg, initSpeed);
+                        double closeTimeout = MoveTimeoutSec(_cfg, _cfg.Speed);
+                        double openTimeout = MoveTimeoutSec(_cfg, openSpeed);
+                        int cycles = Math.Max(1, _cfg.Cycles);
+
+                        // 1. Open fully and let the sensors settle at the baseline.
+                        _motor.ServoMoveDirect(_cfg.OpenPos, initSpeed, _cfg.Accel);
+                        RunUntilReached(GripperPhase.Opening, _cfg.OpenPos, initOpenTimeout, st, stopWhenSettled: true);
+                        RunTimedPhase(GripperPhase.SettleOpen, _cfg.OpenPos, _cfg.SettleOpenSec, st);
+
+                        if (_cfg.UseStaircase)
                         {
-                            bool last = cycle == cycles;
-
-                            // 2. Close at low velocity, sampling the whole transition.
-                            _motor.ServoMoveDirect(_cfg.ClosePos, _cfg.Speed, _cfg.Accel);
-                            int holdPos = _cfg.ClosePos;
-                            bool forceStop = RunUntilReached(GripperPhase.Closing, _cfg.ClosePos, closeTimeout, st,
-                                _cfg.AllowGripStall, _cfg.MaxForceStopN, stopWhenSettled: !_cfg.AllowGripStall);
-                            if (forceStop && !_cts.IsCancellationRequested)
+                            RunStaircase(st, cycles);
+                        }
+                        else
+                        {
+                            for (int cycle = 1; cycle <= cycles && !_cts.IsCancellationRequested; cycle++)
                             {
-                                holdPos = _lastServoPos;
-                                _motor.ServoMoveDirect(holdPos, _cfg.Speed, _cfg.Accel);
-                                _log($"[gripper-exp] Cycle {cycle}/{cycles}: force stop (>= {_cfg.MaxForceStopN:F2} N) at servo pos {holdPos}");
-                            }
+                                bool last = cycle == cycles;
 
-                            // 3. Hold the closed position so the settle/creep shows up.
-                            RunTimedPhase(GripperPhase.Holding, holdPos, _cfg.HoldCloseSec, st);
+                                // 2. Close at low velocity, sampling the whole transition.
+                                _motor.ServoMoveDirect(_cfg.ClosePos, _cfg.Speed, _cfg.Accel);
+                                int holdPos = _cfg.ClosePos;
+                                bool forceStop = RunUntilReached(GripperPhase.Closing, _cfg.ClosePos, closeTimeout, st,
+                                    _cfg.AllowGripStall, _cfg.MaxForceStopN, stopWhenSettled: !_cfg.AllowGripStall);
+                                if (forceStop && !_cts.IsCancellationRequested)
+                                {
+                                    holdPos = _lastServoPos;
+                                    _motor.ServoMoveDirect(holdPos, _cfg.Speed, _cfg.Accel);
+                                    _log($"[gripper-exp] Cycle {cycle}/{cycles}: force stop (>= {_cfg.MaxForceStopN:F2} N) at servo pos {holdPos}");
+                                }
 
-                            // 4. Optional post-close stepper excursion (e.g., Z- then return Z, or X+ then return X).
-                            if (_cfg.MotionMode != GripperMotionMode.None && !_cts.IsCancellationRequested)
-                            {
-                                RunPostCloseExcursion(st);
-                            }
+                                // 3. Hold the closed position so the settle/creep shows up.
+                                RunTimedPhase(GripperPhase.Holding, holdPos, _cfg.HoldCloseSec, st);
 
-                            // 5. Release gripper (always between cycles; after the last one only if ReleaseAtEnd).
-                            if ((!last || _cfg.ReleaseAtEnd) && !_cts.IsCancellationRequested)
-                            {
-                                _motor.ServoMoveDirect(_cfg.OpenPos, openSpeed, openAccel);
-                                RunUntilReached(GripperPhase.Releasing, _cfg.OpenPos, openTimeout, st, stopWhenSettled: true);
-                                if (!last) RunTimedPhase(GripperPhase.SettleOpen, _cfg.OpenPos, _cfg.SettleOpenSec, st);
+                                // 4. Optional post-close stepper excursion (e.g., Z- then return Z, or X+ then return X).
+                                if (_cfg.MotionMode != GripperMotionMode.None && !_cts.IsCancellationRequested)
+                                {
+                                    RunPostCloseExcursion(st);
+                                }
+
+                                // 5. Release gripper (always between cycles; after the last one only if ReleaseAtEnd).
+                                if ((!last || _cfg.ReleaseAtEnd) && !_cts.IsCancellationRequested)
+                                {
+                                    _motor.ServoMoveDirect(_cfg.OpenPos, openSpeed, openAccel);
+                                    RunUntilReached(GripperPhase.Releasing, _cfg.OpenPos, openTimeout, st, stopWhenSettled: true);
+                                    if (!last) RunTimedPhase(GripperPhase.SettleOpen, _cfg.OpenPos, _cfg.SettleOpenSec, st);
+                                }
                             }
                         }
                     }
@@ -478,7 +491,7 @@ namespace ControlGui.Core.Haptic
                 var onsets = ComputeOnsets(_allSamples);
                 lock (_lock) { _onsets = onsets; }
 
-                bool stopped = _cts.IsCancellationRequested;
+                bool stopped = _cts.IsCancellationRequested && !_cfg.ManualSensorOnly;
                 SetStatus(s => s with
                 {
                     Running = false,
@@ -523,8 +536,9 @@ namespace ControlGui.Core.Haptic
         }
 
         private bool HasStepperMotion() =>
-            (_cfg.Schedule is { Count: > 0 } sched && sched.Any(s => s.StepperDir != ScheduleStepperDir.None && Math.Abs(s.StepperDistanceMm) > 1e-6))
-            || (_cfg.Schedule is not { Count: > 0 } && _cfg.MotionMode != GripperMotionMode.None);
+            !_cfg.ManualSensorOnly &&
+            ((_cfg.Schedule is { Count: > 0 } sched && sched.Any(s => s.StepperDir != ScheduleStepperDir.None && Math.Abs(s.StepperDistanceMm) > 1e-6))
+            || (_cfg.Schedule is not { Count: > 0 } && _cfg.MotionMode != GripperMotionMode.None));
 
         /// <summary>
         /// Runs each schedule step in order: start delay, gripper move, relative stepper move, end delay.
@@ -997,11 +1011,17 @@ namespace ControlGui.Core.Haptic
                 Array.Fill(mv, double.NaN);
             }
 
-            var fb = ServoFeedbackSafe();
-            if (fb != null) _lastServoPos = fb.Dynamics.Position;
-            int servoPos = fb?.Dynamics.Position ?? _lastServoPos;
-            double loadPct = fb?.Dynamics.LoadPercent ?? double.NaN;
-            double voltV = fb?.Health.VoltageV ?? double.NaN;
+            int servoPos = 0;
+            double loadPct = double.NaN;
+            double voltV = double.NaN;
+            if (!_cfg.ManualSensorOnly)
+            {
+                var fb = ServoFeedbackSafe();
+                if (fb != null) _lastServoPos = fb.Dynamics.Position;
+                servoPos = fb?.Dynamics.Position ?? _lastServoPos;
+                loadPct = fb?.Dynamics.LoadPercent ?? double.NaN;
+                voltV = fb?.Health.VoltageV ?? double.NaN;
+            }
 
             double stepX, stepY, stepZ;
             if (HasStepperMotion())
@@ -1262,7 +1282,7 @@ namespace ControlGui.Core.Haptic
                 ["cycles"] = Math.Max(1, _cfg.Cycles).ToString(CultureInfo.InvariantCulture),
                 ["max_force_stop_n"] = _cfg.MaxForceStopN?.ToString(CultureInfo.InvariantCulture) ?? "",
                 ["experiment_type"] = _cfg.ExperimentType,
-                ["ramp_mode"] = _cfg.UseStaircase ? "staircase" : "continuous",
+                ["ramp_mode"] = _cfg.ManualSensorOnly ? "manual" : _cfg.UseStaircase ? "staircase" : "continuous",
                 ["staircase_steps"] = Math.Max(2, _cfg.StaircaseSteps).ToString(CultureInfo.InvariantCulture),
                 ["step_hold_sec"] = _cfg.StepHoldSec.ToString(CultureInfo.InvariantCulture),
                 ["step_settle_sec"] = _cfg.StepSettleSec.ToString(CultureInfo.InvariantCulture),

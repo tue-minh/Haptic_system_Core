@@ -13,7 +13,7 @@
 %   'mv_offset' : ADC mV offset removed before pressure conversion (default 0)
 %   'mv_to_kpa' : pressure scale kPa/mV (default NaN -> keep mV)
 %   'finger'    : 'auto' | 'left' | 'right' | 'max' (default 'auto')
-%   'nbins'     : number of force bins for mean +/- SD curves (default 20)
+%   'nbins'     : number of force bins for mean +/- SD curves (default 15)
 %
 % Table III chamber-to-force mapping:
 %   A: -Fx, B: Fz, C: +Fx, D: -Fy, E: +Fy
@@ -66,7 +66,7 @@ function [files, opts] = localParseArgs(varargin)
     opts.mvOffset = 0.0;
     opts.mvToKpa = NaN;
     opts.finger = 'auto';
-    opts.nbins = 20;
+    opts.nbins = 15;
     posArgs = {};
     i = 1;
     while i <= numel(varargin)
@@ -181,7 +181,7 @@ function ds = localLoadDb(dbPath, opts, calibrated)
     if hasServo
         sel = [sel, 'COALESCE(CAST(servo_pos AS TEXT),''NaN'') AS servo_pos'];
     else
-        sel = [sel, 'NULL AS servo_pos'];
+        sel = [sel, '''NaN'' AS servo_pos'];
     end
     for c = 0:4
         sel = [sel, sprintf(', COALESCE(CAST(adc%d_mv AS TEXT),''NaN'') AS adc%d_mv', c, c)]; %#ok<AGROW>
@@ -208,7 +208,7 @@ function ds = localLoadDb(dbPath, opts, calibrated)
     if hasTargetPos
         sel = [sel, ', COALESCE(CAST(target_pos AS TEXT),''NaN'') AS target_pos'];
     else
-        sel = [sel, ', NULL AS target_pos'];
+        sel = [sel, ', ''NaN'' AS target_pos'];
     end
     sel = [sel, ' FROM samples ORDER BY id ASC'];
     tbl = fetch(conn, sel);
@@ -275,12 +275,12 @@ function ds = localLoadDb(dbPath, opts, calibrated)
         ds.pressCols = ds.adcMv;
     end
 
-    ds.chIdx = localChamberIndex(ds.meta.chamber_tag, ds.adcMv);
+    ds.chIdx = localChamberIndex(ds.meta.chamber_tag, ds.adcMv, dbPath);
     [ds.forceSensed, ds.fingerUsed] = localForceForChamber(ds, ds.chIdx, opts.finger);
 end
 
 %% ------------------------------------------------------------------
-function idx = localChamberIndex(tag, adcMv)
+function idx = localChamberIndex(tag, adcMv, dbPath)
     tagU = upper(strtrim(string(tag)));
     idx = 0;
     if startsWith(tagU, "A_"), idx = 1;
@@ -292,11 +292,37 @@ function idx = localChamberIndex(tag, adcMv)
     if idx == 0 && ismember(tagU, ["A","B","C","D","E"])
         idx = double(char(tagU)) - double('A') + 1;
     end
+    if idx == 0 && nargin >= 3 && ~isempty(dbPath)
+        [~, baseName] = fileparts(char(dbPath));
+        idx = localChamberFromName(lower(baseName));
+    end
     if idx == 0
         spans = max(adcMv, [], 1, 'omitnan') - min(adcMv, [], 1, 'omitnan');
         spans(~isfinite(spans)) = -Inf;
         [bestVal, idx] = max(spans);
         if isempty(bestVal) || ~isfinite(bestVal), idx = 1; end
+    end
+end
+
+function idx = localChamberFromName(name)
+    idx = 0;
+    if isempty(name), return; end
+    toks = { ...
+        '-fx', 1; 'minus_fx', 1; 'fx_neg', 1; 'fx-', 1; 'a_tip', 1; ...
+        'chamber_a', 1; 'valve_a', 1; 'slide_down', 1; ...
+        '+fx', 3; 'plus_fx', 3; 'fx_pos', 3; 'fx+', 3; 'c_base', 3; ...
+        'chamber_c', 3; 'valve_c', 3; 'slide_up', 3; ...
+        '-fy', 4; 'minus_fy', 4; 'fy_neg', 4; 'fy-', 4; 'd_left', 4; ...
+        'chamber_d', 4; 'valve_d', 4; 'pull', 4; ...
+        '+fy', 5; 'plus_fy', 5; 'fy_pos', 5; 'fy+', 5; 'e_right', 5; ...
+        'chamber_e', 5; 'valve_e', 5; 'push', 5; ...
+        'fz', 2; 'b_mid', 2; 'chamber_b', 2; 'valve_b', 2; 'squeeze', 2; 'normal', 2; ...
+        'fx', 1; 'fy', 4};
+    for k = 1:size(toks, 1)
+        if contains(name, toks{k, 1})
+            idx = toks{k, 2};
+            return;
+        end
     end
 end
 
@@ -353,6 +379,75 @@ function m = localActiveMask(phase)
     phL = lower(strtrim(string(phase)));
     m = phL == "closing" | phL == "holding" | phL == "releasing";
     if ~any(m), m = true(size(phL)); end
+end
+
+function tf = localIsManualDataset(ds)
+    expType = lower(strtrim(string(ds.meta.experiment_type)));
+    rampMode = lower(strtrim(string(ds.meta.ramp_mode)));
+    phL = lower(strtrim(string(ds.phase)));
+    tf = expType == "static_fp_manual" || rampMode == "manual" || ...
+        (~any(phL == "closing") && ~any(phL == "releasing"));
+end
+
+function [mLoad, mUnload] = localSplitManualLoadUnload(t, f)
+    t = double(t(:));
+    f = double(f(:));
+    n = numel(f);
+    dt = localMedianDt(t);
+    if ~isfinite(dt) || dt <= 0, dt = 0.02; end
+    if n == 0
+        mLoad = false(0, 1); mUnload = false(0, 1);
+        return;
+    end
+
+    good = isfinite(f);
+    if ~any(good)
+        fFill = zeros(n, 1);
+    elseif all(good)
+        fFill = f;
+    else
+        idxGood = find(good);
+        if numel(idxGood) == 1
+            fFill = repmat(f(idxGood), n, 1);
+        else
+            fFill = interp1(idxGood, f(good), (1:n)', 'linear');
+            fFill(1:idxGood(1)) = f(idxGood(1));
+            fFill(idxGood(end):n) = f(idxGood(end));
+        end
+    end
+
+    win = max(3, round(0.25 / dt));
+    win = min(win, n);
+    fSmooth = movmean(fFill, win);
+
+    tEff = t;
+    dtAll = diff(t);
+    if n >= 2 && (any(~isfinite(t)) || any(dtAll <= 0))
+        tEff = (0:n-1)' * dt;
+    end
+    if n >= 2
+        df = gradient(fSmooth, tEff);
+    else
+        df = zeros(n, 1);
+    end
+
+    fRange = max(fSmooth) - min(fSmooth);
+    if ~isfinite(fRange), fRange = 0; end
+    rateThr = max(0.05, 0.015 * max(0, fRange));
+
+    dirV = zeros(n, 1);
+    dir = 0;
+    for k = 1:n
+        dk = df(k);
+        if isfinite(dk) && dk > rateThr
+            dir = 1;
+        elseif isfinite(dk) && dk < -rateThr
+            dir = -1;
+        end
+        dirV(k) = dir;
+    end
+    mLoad = (dirV >= 0) & isfinite(f);
+    mUnload = (dirV < 0) & isfinite(f);
 end
 
 function s = localMetaTitle(ds, chIdx, fgUsed)
@@ -422,19 +517,32 @@ function localPlotTimeDomain(ds)
     phaseColors = [0.85 0.33 0.10; 0.18 0.55 0.34; 0.25 0.41 0.88];
     tf = t(isfinite(t));
 
+    isManual = localIsManualDataset(ds);
     ax(1) = subplot(3, 1, 1);
     yyaxis(ax(1), 'left');
     plot(ax(1), t, f, '-', 'Color', [0.86 0.08 0.24], 'LineWidth', 1.3, ...
         'DisplayName', sprintf('Sensed force (%s) [N]', char(ds.fingerUsed)));
     ylabel(ax(1), 'Sensed Force [N]');
     yyaxis(ax(1), 'right');
-    plot(ax(1), t, ds.srvPos, '-', 'Color', [0.1 0.1 0.1], 'LineWidth', 1.1, ...
-        'DisplayName', 'Servo position');
-    ylabel(ax(1), 'Servo Position [step]');
+    if isManual
+        plot(ax(1), t, adc, '-', 'Color', [0.25 0.41 0.88], 'LineWidth', 1.1, ...
+            'DisplayName', 'Measured valve ADC');
+        ylabel(ax(1), 'Measured Valve ADC [mV]');
+    else
+        plot(ax(1), t, ds.srvPos, '-', 'Color', [0.1 0.1 0.1], 'LineWidth', 1.1, ...
+            'DisplayName', 'Servo position');
+        ylabel(ax(1), 'Servo Position [step]');
+    end
     grid(ax(1), 'on');
     hold(ax(1), 'on');
     title(ax(1), localMetaTitle(ds, ch, ds.fingerUsed), 'Interpreter', 'none');
-    localShadePhases(ax(1), t, ph, phaseNames, phaseColors);
+    if isManual
+        [mLoad, mUnload] = localSplitManualLoadUnload(t, f);
+        localShadeMask(ax(1), t, mLoad, [0.18 0.55 0.34], 'Loading');
+        localShadeMask(ax(1), t, mUnload, [0.25 0.41 0.88], 'Unloading');
+    else
+        localShadePhases(ax(1), t, ph, phaseNames, phaseColors);
+    end
     legend(ax(1), 'Location', 'best');
 
     ax(2) = subplot(3, 1, 2);
@@ -497,6 +605,37 @@ function localShadePhases(ax, t, ph, phaseNames, colors)
             if ~isfinite(x0) || ~isfinite(x1) || x1 <= x0, continue; end
             patch(ax, 'XData', [x0 x1 x1 x0], 'YData', [yl(1) yl(1) yl(2) yl(2)], ...
                 'FaceColor', colors(k, :), 'FaceAlpha', 0.12, 'EdgeColor', 'none', ...
+                'HandleVisibility', 'off');
+        end
+    end
+    ylim(ax, yl);
+end
+
+function localShadeMask(ax, t, mask, color, label)
+    t = double(t(:));
+    mask = logical(mask(:));
+    if ~any(mask), return; end
+    yl = ylim(ax);
+    if numel(yl) ~= 2 || any(~isfinite(yl)) || yl(1) == yl(2)
+        yl = [0 1];
+    end
+    dtDefault = localMedianDt(t);
+    if ~isfinite(dtDefault) || dtDefault <= 0, dtDefault = 1; end
+    d = diff([false; mask; false]);
+    starts = find(d == 1);
+    ends = find(d == -1) - 1;
+    for s = 1:numel(starts)
+        i0 = starts(s); i1 = ends(s);
+        if i1 < numel(t), x1 = t(i1 + 1); else, x1 = t(i1) + dtDefault; end
+        x0 = t(i0);
+        if ~isfinite(x0) || ~isfinite(x1) || x1 <= x0, continue; end
+        if s == 1
+            patch(ax, 'XData', [x0 x1 x1 x0], 'YData', [yl(1) yl(1) yl(2) yl(2)], ...
+                'FaceColor', color, 'FaceAlpha', 0.08, 'EdgeColor', 'none', ...
+                'DisplayName', label);
+        else
+            patch(ax, 'XData', [x0 x1 x1 x0], 'YData', [yl(1) yl(1) yl(2) yl(2)], ...
+                'FaceColor', color, 'FaceAlpha', 0.08, 'EdgeColor', 'none', ...
                 'HandleVisibility', 'off');
         end
     end
@@ -620,6 +759,7 @@ function res = localAnalyzeStatic(datasets, opts)
         active = phL == "closing" | phL == "holding" | phL == "releasing";
         if ~any(active), active = true(size(phL)); end
 
+        isManual = localIsManualDataset(ds);
         isStair = lower(strtrim(ds.meta.ramp_mode)) == "staircase" && ...
             ds.hasTargetPos && any(isfinite(ds.targetPos));
         if isStair
@@ -632,6 +772,14 @@ function res = localAnalyzeStatic(datasets, opts)
             [segF, segP] = localStaircaseMeans(ds.t_s, f, p, phL, ds.targetPos, "releasing", settleSec);
             unloadF{ch} = [unloadF{ch}; segF];
             unloadP{ch} = [unloadP{ch}; segP];
+        elseif isManual
+            [mL, mU] = localSplitManualLoadUnload(ds.t_s, f);
+            mL = mL & isfinite(p);
+            mU = mU & isfinite(p);
+            loadF{ch} = [loadF{ch}; f(mL)];
+            loadP{ch} = [loadP{ch}; p(mL)];
+            unloadF{ch} = [unloadF{ch}; f(mU)];
+            unloadP{ch} = [unloadP{ch}; p(mU)];
         else
             keepL = localTrimFlatPhase(ds.t_s, ds.srvPos, phL, "closing");
             keepU = localTrimFlatPhase(ds.t_s, ds.srvPos, phL, "releasing");
@@ -665,6 +813,9 @@ function res = localAnalyzeStatic(datasets, opts)
                 fTop = localPrctileSorted(f(closMask), 80);
                 hiMask = closMask & f >= fTop;
             end
+        end
+        if ~any(hiMask) && isManual
+            hiMask = active & isfinite(f) & f >= localPrctileSorted(f(active), 85);
         end
         if ~any(baseMask), baseMask = active; end
         if ~any(hiMask), hiMask = active; end

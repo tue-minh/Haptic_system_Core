@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:ControlGui.Wpf.Controls"
         xmlns:panels="clr-namespace:ControlGui.Wpf.Panels"
-        Title="Gripper Static Force–Pressure (Slow Close &amp; Open) — SQLite"
+        Title="Static Force–Pressure (Manual Hand Force) — SQLite"
         Height="880" Width="1420"
         WindowStartupLocation="CenterOwner"
         Background="#FAFAFA">
@@ -67,145 +67,6 @@
                     </StackPanel>
                 </GroupBox>
 
-                <GroupBox Header="Hardware Setup (Gripper)" FontWeight="Bold" Margin="0,0,0,8">
-                    <StackPanel Margin="6">
-                        <Grid Margin="0,0,0,6">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="58"/>
-                                <ColumnDefinition Width="44"/>
-                                <ColumnDefinition Width="68"/>
-                                <ColumnDefinition Width="50"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Servo ID:" VerticalAlignment="Center" FontWeight="Normal"/>
-                            <TextBox Grid.Column="1" x:Name="TxtServoId" Text="1" Margin="0,0,6,0" VerticalContentAlignment="Center"
-                                     FontWeight="Normal" TextChanged="OnServoIdTextChanged"/>
-                            <Button Grid.Column="2" x:Name="BtnScanServo" Content="Scan ID" Margin="0,0,4,0" FontWeight="Normal"
-                                    IsEnabled="False" ToolTip="Scan bus for active STS3215 servo IDs (1..16)" Click="OnScanServoClick"/>
-                            <Button Grid.Column="3" x:Name="BtnPingServo" Content="Ping" Margin="0,0,4,0" FontWeight="Normal"
-                                    IsEnabled="False" ToolTip="Ping the selected servo ID" Click="OnPingServoClick"/>
-                            <TextBlock Grid.Column="4" x:Name="TxtServoStatus" Text="Offline" VerticalAlignment="Center"
-                                       Foreground="#757575" FontSize="11" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                        </Grid>
-
-                        <StackPanel Orientation="Horizontal">
-                            <Button x:Name="BtnGoOpen" Content="Go Open" Width="110" Margin="0,0,8,0" FontWeight="Normal" IsEnabled="False"
-                                    ToolTip="Move to 'Open pos' at the open speed/accel below" Click="OnGoOpenClick"/>
-                            <Button x:Name="BtnGoClose" Content="Go Close" Width="110" FontWeight="Normal" IsEnabled="False"
-                                    ToolTip="Move to 'Partial close pos' at the close speed/accel below (check/calibrate the target)" Click="OnGoCloseClick"/>
-                        </StackPanel>
-                    </StackPanel>
-                </GroupBox>
-
-                <GroupBox Header="Gripper Slow Ramp (Close &amp; Open)" FontWeight="Bold" Margin="0,0,0,8">
-                  <StackPanel Margin="6">
-                    <Grid Margin="0,0,0,2">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="132"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="110"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                        </Grid.RowDefinitions>
-
-                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Mode:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <ComboBox Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="3" x:Name="CboRampMode" Margin="0,3" FontWeight="Normal"
-                                  SelectionChanged="OnRampModeChanged">
-                            <ComboBoxItem Content="Staircase Hold (Static 1a)" Tag="staircase" IsSelected="True"/>
-                            <ComboBoxItem Content="Continuous Slow Ramp" Tag="continuous"/>
-                        </ComboBox>
-
-                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Steps:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="1" Grid.Column="1" x:Name="TxtStairSteps" Text="8" Margin="0,3,8,3" FontWeight="Normal"
-                                 ToolTip="Number of equal position steps between Open pos and Partial close pos (>= 2)"/>
-                        <TextBlock Grid.Row="1" Grid.Column="2" Text="Hold/step (s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="1" Grid.Column="3" x:Name="TxtStepHoldSec" Text="2.5" Margin="0,3" FontWeight="Normal"
-                                 ToolTip="Hold time at each step after the move reaches or settles"/>
-
-                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Settle/step (s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="2" Grid.Column="1" x:Name="TxtStepSettleSec" Text="1.0" Margin="0,3,8,3" FontWeight="Normal"
-                                 ToolTip="Stored in the DB as the steady-state discard window for offline analysis"/>
-                    </Grid>
-
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="132"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="110"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                        </Grid.RowDefinitions>
-
-                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Open pos:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <Grid Grid.Row="0" Grid.Column="1" Margin="0,3,8,3">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBox x:Name="TxtOpenPos" Text="55" FontWeight="Normal" ToolTip="Servo step for fully open (55..419)"/>
-                            <Button Grid.Column="1" Content="Use Cur" Margin="4,0,0,0" Padding="4,0" FontWeight="Normal"
-                                    ToolTip="Copy the live servo position" Click="OnUseCurOpenClick"/>
-                        </Grid>
-                        <TextBlock Grid.Row="0" Grid.Column="2" Text="Partial close pos:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <Grid Grid.Row="0" Grid.Column="3" Margin="0,3">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBox x:Name="TxtClosePos" Text="300" FontWeight="Normal"
-                                     ToolTip="Servo step for the partial close target; keep well below full close (420)"/>
-                            <Button Grid.Column="1" Content="Use Cur" Margin="4,0,0,0" Padding="4,0" FontWeight="Normal"
-                                    ToolTip="Copy the live servo position" Click="OnUseCurCloseClick"/>
-                        </Grid>
-
-                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Close speed (steps/s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="1" Grid.Column="1" x:Name="TxtCloseSpeed" Text="40" Margin="0,3,8,3" FontWeight="Normal"
-                                 ToolTip="Note: MotorWorker.ServoMoveDirect clamps speed to 100..3000"/>
-                        <TextBlock Grid.Row="1" Grid.Column="2" Text="Close accel:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="1" Grid.Column="3" x:Name="TxtCloseAccel" Text="15" Margin="0,3" FontWeight="Normal"
-                                 ToolTip="Note: MotorWorker.ServoMoveDirect clamps accel to 10..200"/>
-
-                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Open speed (steps/s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="2" Grid.Column="1" x:Name="TxtOpenSpeed" Text="40" Margin="0,3,8,3" FontWeight="Normal"
-                                 ToolTip="Note: MotorWorker.ServoMoveDirect clamps speed to 100..3000"/>
-                        <TextBlock Grid.Row="2" Grid.Column="2" Text="Open accel:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="2" Grid.Column="3" x:Name="TxtOpenAccel" Text="15" Margin="0,3" FontWeight="Normal"
-                                 ToolTip="Note: MotorWorker.ServoMoveDirect clamps accel to 10..200"/>
-
-                        <TextBlock Grid.Row="3" Grid.Column="0" Text="Settle open (s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="3" Grid.Column="1" x:Name="TxtSettleSec" Text="1.5" Margin="0,3,8,3" FontWeight="Normal"/>
-                        <TextBlock Grid.Row="3" Grid.Column="2" Text="Hold close (s):" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="3" Grid.Column="3" x:Name="TxtHoldSec" Text="2.0" Margin="0,3" FontWeight="Normal"/>
-
-                        <TextBlock Grid.Row="4" Grid.Column="0" Text="Cycles:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
-                        <TextBox Grid.Row="4" Grid.Column="1" x:Name="TxtCycles" Text="1" Margin="0,3,8,3" FontWeight="Normal"
-                                 ToolTip="Close → Hold → Release repeats; one DB holds all cycles"/>
-
-                        <CheckBox Grid.Row="5" Grid.Column="0" Grid.ColumnSpan="2" x:Name="ChkMaxForce" Content="Max force stop (N):"
-                                  VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"
-                                  ToolTip="Stop closing and hold when max(L,R Fmag) ≥ limit on 2 consecutive samples"/>
-                        <TextBox Grid.Row="5" Grid.Column="2" Grid.ColumnSpan="2" x:Name="TxtMaxForce" Text="15.0" Margin="0,3" FontWeight="Normal"
-                                 IsEnabled="{Binding IsChecked, ElementName=ChkMaxForce}"/>
-
-                        <TextBlock Grid.Row="6" Grid.Column="0" Grid.ColumnSpan="4"
-                                   Text="Grip-stall detection is off so a slow ramp is not cut short; a move ends early once the servo stops for 1.5 s (object or end-stop). Timeouts scale with 1/speed."
-                                   FontSize="11" Foreground="#616161" FontWeight="Normal" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                    </Grid>
-                  </StackPanel>
-                </GroupBox>
-
                 <panels:HapticMappingPanel x:Name="PanelMapping" Margin="0,0,0,8"/>
 
                 <GroupBox Header="Sampling &amp; SQLite Logging" FontWeight="Bold" Margin="0,0,0,8">
@@ -245,11 +106,11 @@
                         <ComboBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" x:Name="CboChamber" Margin="0,3" FontWeight="Normal"
                                   SelectionChanged="OnChamberChanged">
                             <ComboBoxItem Content="Auto" Tag="Auto" IsSelected="True"/>
-                            <ComboBoxItem Content="A_Tip" Tag="A_Tip"/>
-                            <ComboBoxItem Content="B_Mid" Tag="B_Mid"/>
-                            <ComboBoxItem Content="C_Base" Tag="C_Base"/>
-                            <ComboBoxItem Content="D_Left" Tag="D_Left"/>
-                            <ComboBoxItem Content="E_Right" Tag="E_Right"/>
+                            <ComboBoxItem Content="A_Tip (-Fx)" Tag="A_Tip"/>
+                            <ComboBoxItem Content="B_Mid (Fz)" Tag="B_Mid"/>
+                            <ComboBoxItem Content="C_Base (+Fx)" Tag="C_Base"/>
+                            <ComboBoxItem Content="D_Left (-Fy)" Tag="D_Left"/>
+                            <ComboBoxItem Content="E_Right (+Fy)" Tag="E_Right"/>
                         </ComboBox>
 
                         <TextBlock Grid.Row="3" Grid.Column="0" Text="SQLite DB:" VerticalAlignment="Center" FontWeight="Normal" Margin="0,3"/>
@@ -258,15 +119,15 @@
                         <Button Grid.Row="3" Grid.Column="3" Content="..." Width="30" HorizontalAlignment="Left" Margin="6,3,0,3" Click="OnBrowseDb" FontWeight="Normal"/>
 
                         <TextBlock Grid.Row="4" Grid.Column="0" Grid.ColumnSpan="4"
-                                   Text="Tables: experiment_meta, samples (5 valve ADC channels, valve command cmd_byte/force/pct A..E, both PaXini metrics), transition_summary"
+                                   Text="Manual hand force logging to SQLite: experiment_meta, samples (5 valve ADC channels, valve command cmd_byte/force/pct A..E, both PaXini metrics), transition_summary"
                                    FontSize="11" Foreground="#616161" FontWeight="Normal" TextWrapping="Wrap" Margin="0,4,0,0"/>
                     </Grid>
                 </GroupBox>
 
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Stretch" Margin="0,2,0,8">
-                    <Button x:Name="BtnStart" Content="Start Experiment" Width="165" Height="34"
+                    <Button x:Name="BtnStart" Content="Start Recording" Width="165" Height="34"
                             Background="#1976D2" Foreground="White" FontWeight="Bold" Margin="0,0,8,0" Click="OnStartClick"/>
-                    <Button x:Name="BtnStop" Content="Stop" Width="165" Height="34"
+                    <Button x:Name="BtnStop" Content="Stop Recording" Width="165" Height="34"
                             IsEnabled="False" FontWeight="Bold" Click="OnStopClick"/>
                 </StackPanel>
 
@@ -275,8 +136,8 @@
                         <ProgressBar x:Name="ProgRun" Height="10" IsIndeterminate="False" Minimum="0" Maximum="1" Value="0" Margin="0,0,0,6"/>
                         <TextBlock x:Name="TxtStatus" Text="Idle — ready" FontFamily="Consolas" FontSize="11"
                                    FontWeight="Normal" TextWrapping="Wrap"/>
-                        <TextBlock x:Name="TxtOnsets" Text="Transitions: ---" FontFamily="Consolas" FontSize="11"
-                                   FontWeight="Normal" TextWrapping="Wrap" Foreground="#1565C0" Margin="0,6,0,0"/>
+                        <TextBlock x:Name="TxtOnsets" Text="" FontSize="10" Foreground="#1565C0"
+                                   FontWeight="Normal" TextWrapping="Wrap" Margin="0,4,0,0"/>
                         <TextBlock x:Name="TxtDbInfo" Text="" FontSize="10" Foreground="#757575"
                                    FontWeight="Normal" TextWrapping="Wrap" Margin="0,4,0,0"/>
                     </StackPanel>
@@ -304,34 +165,26 @@
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
-                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Servo pos" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
-                    <TextBlock Grid.Row="1" Grid.Column="0" x:Name="TxtLivePos" Text="---" FontFamily="Consolas" FontSize="16" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="L Fmag N" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Row="1" Grid.Column="0" x:Name="TxtLiveLF" Text="---" FontFamily="Consolas" FontSize="16" Foreground="#1976D2" HorizontalAlignment="Center"/>
 
-                    <TextBlock Grid.Row="0" Grid.Column="1" Text="Load %" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
-                    <TextBlock Grid.Row="1" Grid.Column="1" x:Name="TxtLiveLoad" Text="---" FontFamily="Consolas" FontSize="16" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Row="0" Grid.Column="1" Text="L Fz N" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Row="1" Grid.Column="1" x:Name="TxtLiveLFz" Text="---" FontFamily="Consolas" FontSize="16" Foreground="#1976D2" HorizontalAlignment="Center"/>
 
-                    <TextBlock Grid.Row="0" Grid.Column="2" Text="L Fmag N" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
-                    <TextBlock Grid.Row="1" Grid.Column="2" x:Name="TxtLiveLF" Text="---" FontFamily="Consolas" FontSize="16" Foreground="#1976D2" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Row="0" Grid.Column="2" Text="R Fmag N" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Row="1" Grid.Column="2" x:Name="TxtLiveRF" Text="---" FontFamily="Consolas" FontSize="16" Foreground="#2E7D32" HorizontalAlignment="Center"/>
 
-                    <TextBlock Grid.Row="0" Grid.Column="3" Text="L Fz N" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
-                    <TextBlock Grid.Row="1" Grid.Column="3" x:Name="TxtLiveLFz" Text="---" FontFamily="Consolas" FontSize="16" Foreground="#1976D2" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Row="0" Grid.Column="3" Text="R Fz N" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Row="1" Grid.Column="3" x:Name="TxtLiveRFz" Text="---" FontFamily="Consolas" FontSize="16" Foreground="#2E7D32" HorizontalAlignment="Center"/>
 
-                    <TextBlock Grid.Row="0" Grid.Column="4" Text="R Fmag N" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
-                    <TextBlock Grid.Row="1" Grid.Column="4" x:Name="TxtLiveRF" Text="---" FontFamily="Consolas" FontSize="16" Foreground="#2E7D32" HorizontalAlignment="Center"/>
-
-                    <TextBlock Grid.Row="0" Grid.Column="5" Text="R Fz N" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
-                    <TextBlock Grid.Row="1" Grid.Column="5" x:Name="TxtLiveRFz" Text="---" FontFamily="Consolas" FontSize="16" Foreground="#2E7D32" HorizontalAlignment="Center"/>
-
-                    <TextBlock Grid.Row="0" Grid.Column="6" Text="Valve max mV" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
-                    <TextBlock Grid.Row="1" Grid.Column="6" x:Name="TxtLiveValve" Text="---" FontFamily="Consolas" FontSize="16" Foreground="#D32F2F" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Row="0" Grid.Column="4" Text="Valve max mV" FontSize="10" Foreground="#757575" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Row="1" Grid.Column="4" x:Name="TxtLiveValve" Text="---" FontFamily="Consolas" FontSize="16" Foreground="#D32F2F" HorizontalAlignment="Center"/>
                 </Grid>
             </GroupBox>
 

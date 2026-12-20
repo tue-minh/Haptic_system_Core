@@ -18,13 +18,12 @@ using Path = System.IO.Path;
 namespace ControlGui.Wpf.Windows
 {
     /// <summary>
-    /// Experiment 1a (static force–pressure): slow partial close and slow open of the gripper while the
-    /// ESP32 valves follow the PaXini sensors; samples go to SQLite. No stepper, no motion schedule.
+    /// Experiment 1a (static force–pressure), manual variant: the user presses on the PaXini sensor(s) by hand
+    /// while the ESP32 valves follow the sensors; samples go to SQLite between Start/Stop Recording.
+    /// No gripper servo, no stepper, no motion schedule.
     /// </summary>
     public partial class GripperStaticForceWindow : Window
     {
-        private const int HomingSpeed = 150;
-
         private readonly Func<MotorWorker?> _getMotor;
         private readonly Func<SensorLink?> _getLeft;
         private readonly Func<SensorLink?> _getRight;
@@ -37,7 +36,6 @@ namespace ControlGui.Wpf.Windows
         private SensorLink? _ownLeft;
         private SensorLink? _ownRight;
         private bool _uiReady = false;
-        private bool _updatingServoUi = false;
         private bool _autoUpdatingDbPath = false;
         private bool _dbPathCustomized = false;
 
@@ -295,23 +293,16 @@ namespace ControlGui.Wpf.Windows
         }
 
         // ------------------------------------------------------------------
-        // Start / stop, manual gripper moves
+        // Start / stop recording
         // ------------------------------------------------------------------
 
         private void OnStartClick(object sender, RoutedEventArgs e)
         {
             var motor = ResolveMotor();
-            if (motor == null)
+            if (motor == null || !motor.Snapshot().Connected)
             {
                 MessageBox.Show(this, "STM32 motor/USB link is not connected.", "Not Connected",
                     MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-
-            if (!motor.Snapshot().ServoOnline)
-            {
-                MessageBox.Show(this, "The gripper servo is offline. Connect the STM32 link and wait for the servo handshake (or ping it).",
-                    "Servo Offline", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -332,9 +323,6 @@ namespace ControlGui.Wpf.Windows
                 cfg = cfg with { DbPath = fresh };
             }
 
-            if (Math.Min(cfg.Speed, cfg.ResolvedOpenSpeed) < MotorConstants.GripperSpeedMin)
-                _log($"[gripper-static-fp] Warning: MotorWorker clamps servo speed to {MotorConstants.GripperSpeedMin}..{MotorConstants.GripperSpeedMax} steps/s; requested {cfg.Speed}/{cfg.ResolvedOpenSpeed}.");
-
             // Pause idle haptic streamer while the runner owns valve synthesis/streaming
             SyncOwnHapticStreamer(false);
 
@@ -346,7 +334,7 @@ namespace ControlGui.Wpf.Windows
 
             BtnStart.IsEnabled = false;
             BtnStop.IsEnabled = true;
-            TxtOnsets.Text = "Transitions: waiting for the closing phase...";
+            TxtOnsets.Text = "Recording manual hand force... press Stop Recording when finished.";
             TxtDbInfo.Text = cfg.DbPath;
         }
 
@@ -355,50 +343,6 @@ namespace ControlGui.Wpf.Windows
             _runner?.Stop();
             BtnStop.IsEnabled = false;
         }
-
-        private void OnGoOpenClick(object sender, RoutedEventArgs e) =>
-            MoveGripper(TxtOpenPos.Text, TxtOpenSpeed.Text, TxtOpenAccel.Text);
-
-        private void OnGoCloseClick(object sender, RoutedEventArgs e) =>
-            MoveGripper(TxtClosePos.Text, TxtCloseSpeed.Text, TxtCloseAccel.Text);
-
-        private void MoveGripper(string pos, string speed, string accel)
-        {
-            if (int.TryParse(pos, out int p) && int.TryParse(speed, out int s) && int.TryParse(accel, out int a))
-                ResolveMotor()?.ServoMoveDirect(p, s, a);
-        }
-
-        private void OnUseCurOpenClick(object sender, RoutedEventArgs e) => CopyLiveServoPos(TxtOpenPos);
-
-        private void OnUseCurCloseClick(object sender, RoutedEventArgs e) => CopyLiveServoPos(TxtClosePos);
-
-        private void CopyLiveServoPos(TextBox target)
-        {
-            if (ResolveMotor()?.Snapshot() is { Connected: true, ServoOnline: true } ms)
-                target.Text = ms.ServoPos.ToString();
-        }
-
-        private bool IsStaircase => (CboRampMode?.SelectedItem as ComboBoxItem)?.Tag?.ToString() == "staircase";
-
-        private void OnRampModeChanged(object sender, SelectionChangedEventArgs e)
-        {
-            if (!_uiReady) return;
-            TxtStairSteps.IsEnabled = TxtStepHoldSec.IsEnabled = TxtStepSettleSec.IsEnabled = IsStaircase;
-        }
-
-        private byte GetServoId() =>
-            byte.TryParse(TxtServoId?.Text, out var id) && id > 0 ? id : MotorConstants.DefaultServoId;
-
-        private void OnServoIdTextChanged(object sender, TextChangedEventArgs e)
-        {
-            if (!_uiReady || _updatingServoUi) return;
-            if (byte.TryParse(TxtServoId?.Text, out var id) && id > 0)
-                ResolveMotor()?.SetServoId(id);
-        }
-
-        private void OnScanServoClick(object sender, RoutedEventArgs e) => ResolveMotor()?.ScanServo();
-
-        private void OnPingServoClick(object sender, RoutedEventArgs e) => ResolveMotor()?.PingServo(GetServoId());
 
         private void OnPingEsp32Click(object sender, RoutedEventArgs e) => ResolveMotor()?.PingHaptic(0x5A);
 
@@ -452,65 +396,6 @@ namespace ControlGui.Wpf.Windows
             static bool Num(string? t, out double v) =>
                 double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out v) && double.IsFinite(v);
 
-            if (!int.TryParse(TxtOpenPos.Text, out int openPos) || !int.TryParse(TxtClosePos.Text, out int closePos))
-            {
-                error = "Open / partial close positions must be integer servo steps.";
-                return false;
-            }
-            openPos = Math.Clamp(openPos, MotorConstants.GripperPosMin, MotorConstants.GripperPosMax - 1);
-            closePos = Math.Clamp(closePos, MotorConstants.GripperPosMin + 1, MotorConstants.GripperPosMax);
-            if (closePos <= openPos)
-            {
-                error = "Partial close position must be greater than the open position.";
-                return false;
-            }
-
-            if (!int.TryParse(TxtCloseSpeed.Text, out int closeSpeed) || closeSpeed < 1 ||
-                !int.TryParse(TxtOpenSpeed.Text, out int openSpeed) || openSpeed < 1)
-            {
-                error = "Close / open speed must be integers >= 1 steps/s.";
-                return false;
-            }
-            if (!int.TryParse(TxtCloseAccel.Text, out int closeAccel) || closeAccel < 1 ||
-                !int.TryParse(TxtOpenAccel.Text, out int openAccel) || openAccel < 1)
-            {
-                error = "Close / open acceleration must be integers >= 1.";
-                return false;
-            }
-            if (!Num(TxtSettleSec.Text, out double settleSec) || settleSec < 0 ||
-                !Num(TxtHoldSec.Text, out double holdSec) || holdSec < 0)
-            {
-                error = "Settle open / hold close must be numbers >= 0 s.";
-                return false;
-            }
-            if (!int.TryParse(TxtCycles.Text, out int cycles) || cycles < 1)
-            {
-                error = "Cycles must be an integer >= 1.";
-                return false;
-            }
-
-            int stairSteps = 8;
-            double stepHoldSec = 2.5, stepSettleSec = 1.0;
-            if (IsStaircase &&
-                (!int.TryParse(TxtStairSteps.Text, out stairSteps) || stairSteps < 2 ||
-                 !Num(TxtStepHoldSec.Text, out stepHoldSec) || stepHoldSec < 0 ||
-                 !Num(TxtStepSettleSec.Text, out stepSettleSec) || stepSettleSec < 0))
-            {
-                error = "Staircase needs Steps >= 2 and Hold/step, Settle/step >= 0 s.";
-                return false;
-            }
-
-            double? maxForce = null;
-            if (ChkMaxForce.IsChecked == true)
-            {
-                if (!Num(TxtMaxForce.Text, out double f) || f <= 0)
-                {
-                    error = "Max force stop must be a number > 0 N.";
-                    return false;
-                }
-                maxForce = f;
-            }
-
             if (!Num(TxtRateHz.Text, out double rateHz) || rateHz < 5 || rateHz > 200)
             {
                 error = "Sample rate must be 5..200 Hz.";
@@ -531,23 +416,7 @@ namespace ControlGui.Wpf.Windows
 
             cfg = new GripperTransitionConfig
             {
-                OpenPos = openPos,
-                ClosePos = closePos,
-                Speed = closeSpeed,
-                Accel = closeAccel,
-                OpenSpeed = openSpeed,
-                OpenAccel = openAccel,
-                InitOpenSpeed = HomingSpeed,
-                AllowGripStall = false,
-                MaxForceStopN = maxForce,
-                Cycles = cycles,
-                UseStaircase = IsStaircase,
-                StaircaseSteps = stairSteps,
-                StepHoldSec = stepHoldSec,
-                StepSettleSec = stepSettleSec,
-                SettleOpenSec = settleSec,
-                HoldCloseSec = holdSec,
-                ReleaseAtEnd = true,
+                ManualSensorOnly = true,
                 SampleRateHz = rateHz,
                 SpiCsIdx = Convert.ToByte(((ComboBoxItem)CboSpiCs.SelectedItem).Tag),
                 VrefMv = vref,
@@ -578,36 +447,9 @@ namespace ControlGui.Wpf.Windows
 
             if (motorConnected)
             {
-                var ms = motorSnap!;
                 string where = externalConnected ? "main window" : "this window";
                 TxtComStatus.Text = $"STM32: connected ({motor!.Port}, via {where})";
                 TxtComStatus.Foreground = Brushes.ForestGreen;
-
-                bool scanning = ms.ServoScanning;
-                BtnScanServo.IsEnabled = !scanning;
-                BtnPingServo.IsEnabled = !scanning;
-                BtnScanServo.Content = scanning ? "Scanning..." : "Scan ID";
-                TxtServoStatus.Text = ms.ServoStatusMsg;
-                TxtServoStatus.Foreground = ms.ServoOnline
-                    ? Brushes.ForestGreen
-                    : (scanning ? Brushes.DarkOrange : Brushes.Crimson);
-
-                if (TxtServoId != null && !TxtServoId.IsFocused && ms.ServoOnline && ms.ServoId > 0)
-                {
-                    string idStr = ms.ServoId.ToString();
-                    if (TxtServoId.Text != idStr)
-                    {
-                        _updatingServoUi = true;
-                        TxtServoId.Text = idStr;
-                        _updatingServoUi = false;
-                    }
-                }
-
-                if (_runner == null && ms.ServoOnline)
-                {
-                    TxtLivePos.Text = ms.ServoPos.ToString();
-                    TxtLiveLoad.Text = $"{ms.ServoLoadPct:F1}";
-                }
             }
             else if (_ownMotor != null)
             {
@@ -622,15 +464,6 @@ namespace ControlGui.Wpf.Windows
                 TxtComStatus.Text = "STM32: not connected — pick a port above and click Connect";
                 TxtComStatus.Foreground = Brushes.Gray;
             }
-
-            if (!motorConnected)
-            {
-                BtnScanServo.IsEnabled = false;
-                BtnPingServo.IsEnabled = false;
-                TxtServoStatus.Text = "Offline";
-                TxtServoStatus.Foreground = Brushes.Gray;
-            }
-            BtnGoOpen.IsEnabled = BtnGoClose.IsEnabled = motorSnap is { Connected: true, ServoOnline: true } && !runnerActive;
 
             BtnPingEsp32.IsEnabled = motorConnected;
             PanelMapping.UpdateFromMotor(motorConnected ? motorSnap : null);
@@ -685,18 +518,10 @@ namespace ControlGui.Wpf.Windows
 
             TxtDbInfo.Text = st.DbPath;
 
-            var onsets = _runner.GetOnsets();
-            if (onsets != null)
-                TxtOnsets.Text = "Transitions: " + onsets.Describe();
-            else if (st.LeftOnsetSec.HasValue || st.RightOnsetSec.HasValue || st.ValveOnsetSec.HasValue)
-                TxtOnsets.Text = $"Transitions: L {st.LeftOnsetSec:F2} s | R {st.RightOnsetSec:F2} s | valve {st.ValveOnsetSec:F2} s";
-
             var live = _runner.GetLiveSamples(1);
             if (live.Count > 0)
             {
                 var s = live[^1];
-                TxtLivePos.Text = s.ServoPos.ToString();
-                TxtLiveLoad.Text = double.IsNaN(s.ServoLoadPct) ? "---" : $"{s.ServoLoadPct:F1}";
                 TxtLiveLF.Text = s.Left != null ? $"{s.Left.FMag:F2}" : "---";
                 TxtLiveLFz.Text = s.Left != null ? $"{s.Left.Fz:F2}" : "---";
                 TxtLiveRF.Text = s.Right != null ? $"{s.Right.FMag:F2}" : "---";

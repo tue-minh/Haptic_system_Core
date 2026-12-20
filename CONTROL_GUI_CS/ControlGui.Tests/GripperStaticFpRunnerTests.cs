@@ -1,5 +1,8 @@
+using System.Diagnostics;
 using ControlGui.Core.Haptic;
 using ControlGui.Core.Motor;
+using ControlGui.Core.Paxini;
+using Microsoft.Data.Sqlite;
 
 namespace ControlGui.Tests
 {
@@ -133,6 +136,90 @@ namespace ControlGui.Tests
             var b = new GripperTransitionConfig { OpenPos = 420, ClosePos = 55 };
 
             Assert.AreEqual(GripperTransitionRunner.MoveTimeoutSec(a, 150), GripperTransitionRunner.MoveTimeoutSec(b, 150), 1e-9);
+        }
+
+        [TestMethod]
+        public void ManualSensorOnlyRunsWithoutServoAndCompletesOnStop()
+        {
+            Assert.AreEqual("static_fp_manual", new GripperTransitionConfig { ManualSensorOnly = true }.ExperimentType);
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "gripper_manual_" + Guid.NewGuid().ToString("N"));
+            string dbPath = Path.Combine(tempDir, "manual.db");
+            var motor = new MotorWorker("MOCK_PORT", mock: true, pollHz: 30.0);
+            motor.Start();
+            GripperTransitionRunner? runner = null;
+            try
+            {
+                Thread.Sleep(250);
+
+                int tick = 0;
+                SensorReading Left()
+                {
+                    int i = Interlocked.Increment(ref tick);
+                    double fx = 0.2 + 0.05 * i;
+                    double fz = 1.0 + 0.5 * Math.Sin(i * 0.25);
+                    return Reading(i, fx, fz);
+                }
+                SensorReading Right()
+                {
+                    int i = Volatile.Read(ref tick);
+                    double fx = -0.1 - 0.03 * i;
+                    double fz = 0.5 + 0.4 * Math.Cos(i * 0.3);
+                    return Reading(i, fx, fz);
+                }
+
+                runner = new GripperTransitionRunner(motor, new GripperTransitionConfig
+                {
+                    ManualSensorOnly = true,
+                    ChamberTag = "A_Tip",
+                    SampleRateHz = 50.0,
+                    DbPath = dbPath,
+                }, Left, Right);
+
+                runner.Start();
+                Thread.Sleep(300);
+                runner.Stop();
+
+                var sw = Stopwatch.StartNew();
+                while (runner.GetStatus().Running && sw.ElapsedMilliseconds < 3000)
+                    Thread.Sleep(20);
+
+                var final = runner.GetStatus();
+                Assert.AreEqual("completed", final.State);
+                Assert.IsTrue(final.SampleCount > 5, $"Expected > 5 samples, got {final.SampleCount}");
+
+                using (var conn = new SqliteConnection($"Data Source={dbPath}"))
+                {
+                    conn.Open();
+                    Assert.AreEqual("static_fp_manual", Scalar(conn, "SELECT value FROM experiment_meta WHERE key = 'experiment_type'"));
+                    Assert.AreEqual("manual", Scalar(conn, "SELECT value FROM experiment_meta WHERE key = 'ramp_mode'"));
+
+                    long total = Convert.ToInt64(Scalar(conn, "SELECT COUNT(*) FROM samples"));
+                    Assert.IsTrue(total > 0);
+                    Assert.AreEqual(total, Convert.ToInt64(Scalar(conn, "SELECT COUNT(*) FROM samples WHERE phase = 'Manual'")));
+                    Assert.AreEqual(total, Convert.ToInt64(Scalar(conn, "SELECT COUNT(*) FROM samples WHERE servo_pos = 0")));
+                }
+            }
+            finally
+            {
+                runner?.Dispose();
+                motor.Shutdown();
+                SqliteConnection.ClearAllPools();
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        private static SensorReading Reading(int i, double fx, double fz) => new(
+            i * 0.02,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
+            fx, 0.0, fz, Math.Sqrt(fx * fx + fz * fz), 0.0, double.NaN,
+            double.NaN, double.NaN, double.NaN, double.NaN, double.NaN, 0, 0, null);
+
+        private static object? Scalar(SqliteConnection conn, string sql)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql;
+            return cmd.ExecuteScalar();
         }
     }
 }
